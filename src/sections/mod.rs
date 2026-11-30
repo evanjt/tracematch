@@ -10,6 +10,7 @@
 //! function that applies it.
 
 mod consensus;
+mod fasthash;
 mod grid;
 mod identity;
 pub mod interestingness;
@@ -53,10 +54,10 @@ pub use traces::{
 // the engine owns the id strings and the persistence.
 pub use identity::{
     ANCHOR_CELL_M, CARRY_COVERAGE, CandidateFate, CandidateResolution, CandidateSection, DEFAULT_K,
-    DISSOLVE_PRESSURE_HI, Decision, GROUND_TOL_M, HysteresisParams, HysteresisState,
-    IdentityParams, IdentityPlan, PendingChange, PriorSection, RECUT_AGREEMENT, RetireReason,
-    Retirement, StepOutcome, dissolve_pressure, earth_cell, identity_plans_run, mutual_overlap,
-    plan_identity, plan_identity_tuned, section_heart, shares_ground,
+    Decision, GROUND_TOL_M, HysteresisParams, HysteresisState, IdentityParams, IdentityPlan,
+    PendingChange, PriorSection, RECUT_AGREEMENT, RetireReason, Retirement, StepOutcome,
+    earth_cell, identity_plans_run, mutual_overlap, plan_identity, plan_identity_tuned,
+    section_heart, shares_ground,
 };
 // Named-corridor resolution scoring: the pure layer decides
 // which visible section carries a name; the engine owns intent storage and
@@ -331,28 +332,10 @@ pub fn dominant_sport(activity_ids: &[String], sport_types: &HashMap<String, Str
         .unwrap_or_else(|| UNKNOWN_SPORT.to_string())
 }
 
-pub fn process_cluster(
-    idx: usize,
-    cluster: OverlapCluster,
-    sport_type: &str,
-    track_map: &HashMap<&str, &[GpsPoint]>,
-    config: &SectionConfig,
-    scale_name: Option<ScaleName>,
-) -> Option<FrequentSection> {
-    process_cluster_with(
-        idx,
-        cluster,
-        sport_type,
-        track_map,
-        config,
-        scale_name,
-        None,
-        &mut MedoidFresh::default(),
-    )
-}
-
-/// [`process_cluster`] picking the medoid through a memo (see
+/// Turn one overlap cluster into a section, picking the medoid through a memo (see
 /// [`MedoidMemo`]), the pair scores it computed left in `fresh`.
+/// `count_portions` false leaves `activity_portions` empty and
+/// `visit_count` at the outing count, for a caller that replaces both.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_cluster_with(
     idx: usize,
@@ -363,6 +346,7 @@ pub(crate) fn process_cluster_with(
     scale_name: Option<ScaleName>,
     medoid: Option<MedoidCtx<'_>>,
     fresh: &mut MedoidFresh,
+    count_portions: bool,
 ) -> Option<FrequentSection> {
     // Select medoid - an ACTUAL GPS trace (resolved from track_map via index ranges)
     let (representative_id, representative_polyline) =
@@ -385,7 +369,11 @@ pub(crate) fn process_cluster_with(
     }
 
     // Compute activity portions for pace comparison
-    let activity_portions = compute_activity_portions(&representative_polyline, track_map, config);
+    let activity_portions = if count_portions {
+        compute_activity_portions(&representative_polyline, track_map, config)
+    } else {
+        Vec::new()
+    };
 
     // The line is the medoid's own slice, never an average of the passes.
     // The other passes only measure how tightly the ground agrees with it:
@@ -608,6 +596,27 @@ mod dominant_sport_tests {
 #[cfg(test)]
 mod process_cluster_tests {
     use super::*;
+
+    fn process_cluster(
+        idx: usize,
+        cluster: OverlapCluster,
+        sport_type: &str,
+        track_map: &HashMap<&str, &[GpsPoint]>,
+        config: &SectionConfig,
+        scale_name: Option<ScaleName>,
+    ) -> Option<FrequentSection> {
+        process_cluster_with(
+            idx,
+            cluster,
+            sport_type,
+            track_map,
+            config,
+            scale_name,
+            None,
+            &mut MedoidFresh::default(),
+            true,
+        )
+    }
 
     const METRE_DEG: f64 = 1.0 / 111_000.0;
 

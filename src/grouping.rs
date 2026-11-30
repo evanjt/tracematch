@@ -17,8 +17,7 @@ use crate::matching::{
 };
 use crate::union_find::UnionFind;
 use crate::{
-    ActivityMatchInfo, Bounds, GpsPoint, GroupingResult, MatchConfig, MatchResult, RouteGroup,
-    RouteSignature,
+    ActivityMatchInfo, Bounds, GpsPoint, GroupingResult, MatchConfig, RouteGroup, RouteSignature,
 };
 
 /// Check if two routes should be GROUPED into the same route.
@@ -32,21 +31,33 @@ use crate::{
 /// 3. Similar total distance (within max_distance_diff_ratio)
 /// 4. Same endpoints (within endpoint_threshold)
 /// 5. Middle points must also match
+#[cfg(test)]
 pub(crate) fn should_group_routes(
     sig1: &RouteSignature,
     sig2: &RouteSignature,
-    match_result: &MatchResult,
+    match_result: &crate::MatchResult,
+    config: &MatchConfig,
+) -> bool {
+    // Match percentage must be high enough
+    if match_result.match_percentage < config.min_match_percentage {
+        return false;
+    }
+    geometry_allows_grouping(sig1, sig2, config)
+}
+
+/// Every criterion of `should_group_routes` that reads the signatures alone:
+/// length, similar total distance, endpoints, loop footprints and middle
+/// points. It needs no comparison result, so the pair loops run it before the
+/// resample-and-AMD comparison and skip that comparison for a pair it refuses.
+pub(crate) fn geometry_allows_grouping(
+    sig1: &RouteSignature,
+    sig2: &RouteSignature,
     config: &MatchConfig,
 ) -> bool {
     // CHECK 0: Both routes must be meaningful length
     if sig1.total_distance < config.min_route_distance
         || sig2.total_distance < config.min_route_distance
     {
-        return false;
-    }
-
-    // CHECK 1: Match percentage must be high enough
-    if match_result.match_percentage < config.min_match_percentage {
         return false;
     }
 
@@ -85,7 +96,7 @@ pub(crate) fn should_group_routes(
         }
 
         // For loops, middle point check is less meaningful since "middle" depends on start.
-        // Just rely on the AMD match percentage check that already passed.
+        // The AMD match percentage decides the rest.
         return true;
     }
 
@@ -231,16 +242,17 @@ pub fn group_signatures_with_progress(
             }
             continue;
         }
-        if !endpoints_could_group(sig1, sig2, config) {
+        if !endpoints_could_group(sig1, sig2, config)
+            || !geometry_allows_grouping(sig1, sig2, config)
+        {
             if (idx as u32 + 1).is_multiple_of(tick_interval) {
                 on_progress(GROUPING_PHASE_COMPARING, idx as u32 + 1, total_pairs);
             }
             continue;
         }
-        if let Some(match_result) =
-            compare_prepared_routes(sig1, &prepared[i], sig2, &prepared[j], config)
-            && should_group_routes(sig1, sig2, &match_result, config)
-        {
+        // The comparison returns a result only at or above the minimum match
+        // percentage, and the geometry gate has already passed.
+        if compare_prepared_routes(sig1, &prepared[i], sig2, &prepared[j], config).is_some() {
             uf.union(&sig1.activity_id, &sig2.activity_id);
         }
         if (idx as u32 + 1).is_multiple_of(tick_interval) {
@@ -328,15 +340,15 @@ pub fn group_signatures_parallel(
             if !distance_ratio_ok(sig1.total_distance, sig2.total_distance) {
                 return None;
             }
-            if !endpoints_could_group(sig1, sig2, config) {
+            if !endpoints_could_group(sig1, sig2, config)
+                || !geometry_allows_grouping(sig1, sig2, config)
+            {
                 return None;
             }
 
-            let match_result =
-                compare_prepared_routes(sig1, &prepared[i], sig2, &prepared[j], config)?;
-            if !should_group_routes(sig1, sig2, &match_result, config) {
-                return None;
-            }
+            // A result means the minimum match percentage is met, and the
+            // geometry gate has already passed.
+            compare_prepared_routes(sig1, &prepared[i], sig2, &prepared[j], config)?;
 
             // Order pair lexicographically, Union-Find doesn't care
             // but consistent ordering keeps the matches list canonical.
@@ -510,16 +522,15 @@ pub fn group_incremental_with_matches(
             if !distance_ratio_ok(sig1.total_distance, sig2.total_distance) {
                 return None;
             }
-            if !endpoints_could_group(sig1, sig2, config) {
+            if !endpoints_could_group(sig1, sig2, config)
+                || !geometry_allows_grouping(sig1, sig2, config)
+            {
                 return None;
             }
 
             let prep1 = prepared[i].get_or_init(|| prepare_route(sig1, config));
             let prep2 = prepared[j].get_or_init(|| prepare_route(sig2, config));
-            let match_result = compare_prepared_routes(sig1, prep1, sig2, prep2, config)?;
-            if !should_group_routes(sig1, sig2, &match_result, config) {
-                return None;
-            }
+            compare_prepared_routes(sig1, prep1, sig2, prep2, config)?;
 
             Some((sig1.activity_id.clone(), sig2.activity_id.clone()))
         })

@@ -917,7 +917,6 @@ Options:
   --replay-identity       replay identity + hysteresis (implies --windows)
   --sweep                 run the constants plateau sweep
   --hyst-k N              hysteresis k
-  --hyst-dissolve F       hysteresis dissolve pressure
   --hyst-recut F          hysteresis recut agreement
   --hyst-floor F[,F..]    merge mutual floor arms (default 0.4 alone)
   --hyst-ratio F[,F..]    merge size ratio arms (default off)
@@ -937,7 +936,6 @@ struct LabArgs {
     sweep: bool,
     replay_identity: bool,
     hyst_k: Option<u8>,
-    hyst_dissolve: Option<f64>,
     hyst_recut: Option<f64>,
     hyst_floor: Option<Vec<f64>>,
     hyst_ratio: Option<Vec<f64>>,
@@ -1016,10 +1014,6 @@ fn parse_args(args: &[String]) -> Result<Option<LabArgs>, String> {
                 );
                 i += 2;
             }
-            "--hyst-dissolve" => {
-                parsed.hyst_dissolve = Some(number(args, i)?);
-                i += 2;
-            }
             "--hyst-recut" => {
                 parsed.hyst_recut = Some(number(args, i)?);
                 i += 2;
@@ -1067,7 +1061,6 @@ fn main() {
         sweep,
         replay_identity,
         hyst_k,
-        hyst_dissolve,
         hyst_recut,
         hyst_floor,
         hyst_ratio,
@@ -1092,9 +1085,6 @@ fn main() {
     let mut hyst_params = HysteresisParams::default();
     if let Some(k) = hyst_k {
         hyst_params.k = k;
-    }
-    if let Some(d) = hyst_dissolve {
-        hyst_params.dissolve_pressure_hi = d;
     }
     if let Some(r) = hyst_recut {
         hyst_params.recut_agreement = r;
@@ -1649,13 +1639,11 @@ fn main() {
             println!();
             println!("=== Identity + hysteresis replay (visible view, same windows) ===");
             let d = HysteresisParams::default();
-            let overridden = hyst_params.k != d.k
-                || hyst_params.dissolve_pressure_hi != d.dissolve_pressure_hi
-                || hyst_params.recut_agreement != d.recut_agreement;
+            let overridden =
+                hyst_params.k != d.k || hyst_params.recut_agreement != d.recut_agreement;
             println!(
-                "  base params: k={} dissolve_pressure_hi={:.2} recut_agreement={:.2} ({})",
+                "  base params: k={} recut_agreement={:.2} ({})",
                 hyst_params.k,
-                hyst_params.dissolve_pressure_hi,
                 hyst_params.recut_agreement,
                 if overridden { "overridden" } else { "defaults" },
             );

@@ -48,9 +48,9 @@ fn every_tunable_cites_its_evidence() {
     );
 }
 
-/// Numeric constants that are storage layout or memory bounds, not detection
-/// tunables, so there is no measured plateau to cite.
-const NOT_TUNABLES: [&str; 10] = [
+/// Numeric constants that are storage layout, memory bounds or scheduling, not
+/// detection tunables, so there is no measured plateau to cite.
+const NOT_TUNABLES: [&str; 11] = [
     "EVIDENCE_CACHE_VERSION",
     "MEMO_CELL_SETS_CAP",
     "MEMO_TRACK_PORTIONS_CAP",
@@ -61,6 +61,7 @@ const NOT_TUNABLES: [&str; 10] = [
     "MEMO_COVERAGE_CAP",
     "MEMO_UNIFY_CAP",
     "MEMO_RESCUE_IDS_CAP",
+    "PORTION_MISS_PAR_MIN",
 ];
 
 #[test]

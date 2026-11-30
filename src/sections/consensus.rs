@@ -11,7 +11,7 @@
 //! 1 / (distance + 1e-6), so a trace lying on the reference outweighs every
 //! other trace by about a million to one and the centroid is the reference
 //! to within float drift. A section's line is never taken from it: it is
-//! the medoid's own slice, and [`super::process_cluster`] measures the other
+//! the medoid's own slice, and [`super::process_cluster_with`] measures the other
 //! passes against that slice, leaving the medoid's own pass out.
 //!
 //! [`compute_consensus_polyline`] walks every trace's R-tree for every

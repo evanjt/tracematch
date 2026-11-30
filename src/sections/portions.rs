@@ -309,6 +309,34 @@ pub fn find_all_track_portions_with_gap(
 
     let ref_tree = build_rtree(reference);
     let ref_length = calculate_route_distance(reference);
+    portions_against(
+        track,
+        reference,
+        &ref_tree,
+        ref_length,
+        threshold,
+        max_gap,
+        |_| false,
+    )
+}
+
+/// [`find_all_track_portions_with_gap`] against a reference whose tree and
+/// length the caller already holds, so a line matched against many tracks
+/// builds them once. `far` names points the caller has proven lie further
+/// than `threshold` from every reference point: they skip the nearest query,
+/// and a wrong `true` would change the result.
+pub(crate) fn portions_against(
+    track: &[GpsPoint],
+    reference: &[GpsPoint],
+    ref_tree: &PointIndex,
+    ref_length: f64,
+    threshold: f64,
+    max_gap: usize,
+    far: impl Fn(&GpsPoint) -> bool,
+) -> Vec<(usize, usize, Direction)> {
+    if track.is_empty() || reference.is_empty() {
+        return Vec::new();
+    }
 
     // Find all contiguous overlapping runs
     let mut runs: Vec<OverlapRun> = Vec::new();
@@ -318,10 +346,11 @@ pub fn find_all_track_portions_with_gap(
     for (i, point) in track.iter().enumerate() {
         let query = [point.latitude, point.longitude];
 
-        let is_near = ref_tree
-            .nearest(&query)
-            .map(|(_, distance)| distance <= threshold)
-            .unwrap_or(false);
+        let is_near = !far(point)
+            && ref_tree
+                .nearest(&query)
+                .map(|(_, distance)| distance <= threshold)
+                .unwrap_or(false);
 
         if is_near {
             if current_start.is_none() {
@@ -371,13 +400,13 @@ pub fn find_all_track_portions_with_gap(
 
     for run in &runs {
         // Try to split into individual laps (handles out-and-back, loops)
-        let laps = split_run_into_laps(track, run, reference, &ref_tree, ref_length);
+        let laps = split_run_into_laps(track, run, reference, ref_tree, ref_length);
         if !laps.is_empty() {
             results.extend(laps);
         } else if run.distance >= min_distance {
             // Fallback: single traversal (original behaviour)
             let direction =
-                detect_direction_robust(&track[run.start_idx..run.end_idx], reference, &ref_tree);
+                detect_direction_robust(&track[run.start_idx..run.end_idx], reference, ref_tree);
             results.push((run.start_idx, run.end_idx, direction));
         }
     }

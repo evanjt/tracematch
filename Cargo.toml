@@ -131,7 +131,7 @@ name = "peak_heap"
 harness = false
 
 [[test]]
-name = "fold_corridor_convergence"
+name = "fold_drift_batch_parity"
 required-features = ["synthetic"]
 
 [[test]]
@@ -153,6 +153,10 @@ path = "examples/route_matching.rs"
 [[example]]
 name = "route_grouping"
 path = "examples/route_grouping.rs"
+
+[[test]]
+name = "grouping_digest"
+required-features = ["counters"]
 
 [[test]]
 name = "grouping_city_corpus"

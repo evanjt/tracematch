@@ -32,7 +32,7 @@
 //!    (`required_visits_for_length`), plus min-length.
 //! 5. **Geometry, one real trace.** Each contributing activity's
 //!    portion is reduced to a single pass (see [`simple_pass_range`]);
-//!    `process_cluster` picks the medoid, takes its actual points as the
+//!    `process_cluster_with` picks the medoid, takes its actual points as the
 //!    polyline, and measures the other passes against them for the
 //!    metadata (confidence, spread, point density). A
 //!    section is always ground someone really covered, never an average
@@ -97,7 +97,8 @@
 //! The source keeps the older physical order (lift functions first, the
 //! grid after); the table is the map.
 
-use super::grid::{CellGrid, bresenham_cells, bridges, runs_in_cells};
+use super::fasthash::{FastMap, FastSet};
+use super::grid::{CellGrid, bresenham_cells, bresenham_iter, bridges, runs_in_cells};
 use super::identity::{
     GROUND_TOL_M, IdentityPlan, RECUT_AGREEMENT, RetireReason, mutual_overlap, shares_ground,
 };
@@ -123,9 +124,17 @@ const M_PER_DEG_LNG_EQUATOR: f64 = 111_320.0;
 
 type Cell = (i32, i32);
 
+/// Cell-keyed map and set on the fixed-seed hasher. No result is read in
+/// iteration order, so the hasher is free to be the cheaper one.
+type CellMap<V> = FastMap<Cell, V>;
+type CellSet = FastSet<Cell>;
+
+/// A set of track numbers on the same hasher.
+type TrackSet = FastSet<u32>;
+
 /// Points of a candidate's portions hashed at 25 m, `(track, lat, lng)`
 /// per cell, the index the end clips and loop agreement read.
-type PointIndex = HashMap<Cell, Vec<(u32, f64, f64)>>;
+type PointIndex = CellMap<Vec<(u32, f64, f64)>>;
 
 /// Deterministic digest of a line's exact coordinates and length, the
 /// identity a memo keys geometry by across folds.
@@ -641,11 +650,11 @@ impl Default for Tunables {
 struct CoverageGrid {
     grid: CellGrid,
     ref_lat: f64,
-    cell_tracks: HashMap<Cell, HashSet<u32>>,
+    cell_tracks: CellMap<TrackSet>,
     /// The tracks that begin or stop in each cell, per kept stretch of
     /// the track: a lift cut is not a terminus, so only the track's
     /// first and last kept points count.
-    cell_ends: HashMap<Cell, HashSet<u32>>,
+    cell_ends: CellMap<TrackSet>,
     /// [`opportunity`] by component cells, for this grid's lifetime: the
     /// same component is asked several times per cut.
     opportunity: std::sync::Mutex<HashMap<Vec<Cell>, usize>>,
@@ -660,7 +669,7 @@ struct CoverageGrid {
     /// on a rebuild, so a count derived from them knows whether the tracks
     /// it saw still sit in the same cells.
     generation: u64,
-    cell_passes: HashMap<Cell, HashMap<u32, u8>>,
+    cell_passes: CellMap<FastMap<u32, u8>>,
     /// Per track, the index ranges that remain once lift-carried spans
     /// are removed. Geometry cuts walk these ranges and nothing else, so
     /// a portion can never bridge across excluded ground that happens to
@@ -688,8 +697,11 @@ impl Clone for CoverageGrid {
 /// Per-track scratch while counting passes through one cell.
 struct PassScratch {
     last_seq: usize,
-    /// (elevation level, passes at that level).
-    levels: Vec<(Option<f64>, u8)>,
+    /// (elevation level, passes at that level). Most fine cells only
+    /// ever see one level, so the first lives inline and `rest` stays
+    /// unallocated; `first` then `rest` is insertion order.
+    first: (Option<f64>, u8),
+    rest: Vec<(Option<f64>, u8)>,
 }
 
 /// Ineligible ground: lift-carried spans (cable cars, chairlifts,
@@ -1065,14 +1077,18 @@ fn rescue_confirmed(
     let bboxes: Vec<Bbox> = tracks
         .iter()
         .map(|(id, pts)| {
-            *leaves
-                .track_bounds
-                .entry((*id).to_string())
-                .or_insert_with(|| super::portions::track_bounds(pts))
+            // Look up before inserting, as `track_num` does: the entry API
+            // would allocate an owned key on every hit.
+            if let Some(bb) = leaves.track_bounds.get(*id) {
+                return *bb;
+            }
+            let bb = super::portions::track_bounds(pts);
+            leaves.track_bounds.insert((*id).to_string(), bb);
+            bb
         })
         .collect();
     let nums: Vec<u32> = tracks.iter().map(|(id, _)| track_num(leaves, id)).collect();
-    let present: HashSet<u32> = nums.iter().copied().collect();
+    let present: TrackSet = nums.iter().copied().collect();
 
     // A span's verdict is `any` over a pure pairwise test, so a rebuild owes
     // the matcher only the members the span has not met: a rescuer still in
@@ -1129,6 +1145,18 @@ struct LiftLine<'a> {
     lng: (f64, f64),
     pad_lat: f64,
     pad_lng: f64,
+    // The line's tree and length, built on its first match rather than once
+    // per candidate descender. Lazy, so a span settled by its memo or reached
+    // by no track builds nothing.
+    index: std::cell::OnceCell<(super::rtree::PointIndex, f64)>,
+    // Whether a point past `pad_lng` is provably beyond the match distance.
+    // Under the cosine floor the pad no longer scales with the tree's own
+    // longitude metres, so the shortcut only holds on latitude there.
+    lng_rejects: bool,
+    // Whether the 2x pad swamps the rounding of the tree's projected metres.
+    // Below a metre, or on a line past valid coordinates, it need not, so the
+    // prefilter stays off and every point takes the nearest query.
+    prefilter: bool,
 }
 
 impl<'a> LiftLine<'a> {
@@ -1138,7 +1166,8 @@ impl<'a> LiftLine<'a> {
         let bot = line.first()?.elevation?;
         let bb = crate::geo_utils::compute_bounds(line);
         let pad_lat = tun.descent_match_m / 111_000.0 * 2.0;
-        let pad_lng = pad_lat / line[0].latitude.to_radians().cos().abs().max(0.01);
+        let cos = line[0].latitude.to_radians().cos().abs();
+        let pad_lng = pad_lat / cos.max(0.01);
         Some(Self {
             line,
             rise: top - bot,
@@ -1146,6 +1175,9 @@ impl<'a> LiftLine<'a> {
             lng: (bb.min_lng, bb.max_lng),
             pad_lat,
             pad_lng,
+            index: std::cell::OnceCell::new(),
+            lng_rejects: cos >= 0.01,
+            prefilter: tun.descent_match_m >= 1.0 && line.iter().all(GpsPoint::is_valid),
         })
     }
 
@@ -1159,25 +1191,57 @@ impl<'a> LiftLine<'a> {
 
     /// Whether `op` comes down most of the line's rise along it, near-straight.
     fn descended_by(&self, op: &[GpsPoint], tun: &Tunables) -> bool {
-        super::find_all_track_portions(op, self.line, tun.descent_match_m)
-            .into_iter()
-            .any(|(ps, pe, _)| {
-                // The portion end is exclusive; the last point on the line is the one before it.
-                let pe = pe.min(op.len()) - 1;
-                if pe <= ps + 2 {
-                    return false;
-                }
-                let (Some(a), Some(b)) = (op[ps].elevation, op[pe].elevation) else {
-                    return false;
-                };
-                if b - a > -self.rise * 0.5 {
-                    return false;
-                }
-                let seg = &op[ps..=pe];
-                let arc = crate::matching::calculate_route_distance(seg);
-                let chord = crate::geo_utils::haversine_distance(&seg[0], &seg[seg.len() - 1]);
-                arc > 1.0 && chord / arc >= tun.lift_min_straight
-            })
+        // The pads are twice the match distance, so a point outside the padded
+        // box sits more than that distance from every line point in the
+        // tree's own metres, and its nearest query could only say "far".
+        // An invalid track point keeps its query, so a panic there stays.
+        let far = |p: &GpsPoint| {
+            self.prefilter
+                && p.is_valid()
+                && (p.latitude < self.lat.0 - self.pad_lat
+                    || p.latitude > self.lat.1 + self.pad_lat
+                    || (self.lng_rejects
+                        && (p.longitude < self.lng.0 - self.pad_lng
+                            || p.longitude > self.lng.1 + self.pad_lng)))
+        };
+        // An empty track has no portions, and the base returns before it
+        // builds a tree that a non-finite line point would panic in.
+        if op.is_empty() {
+            return false;
+        }
+        let (tree, length) = self.index.get_or_init(|| {
+            (
+                super::rtree::build_rtree(self.line),
+                crate::matching::calculate_route_distance(self.line),
+            )
+        });
+        super::portions::portions_against(
+            op,
+            self.line,
+            tree,
+            *length,
+            tun.descent_match_m,
+            super::TRACK_GAP_POINTS,
+            far,
+        )
+        .into_iter()
+        .any(|(ps, pe, _)| {
+            // The portion end is exclusive; the last point on the line is the one before it.
+            let pe = pe.min(op.len()) - 1;
+            if pe <= ps + 2 {
+                return false;
+            }
+            let (Some(a), Some(b)) = (op[ps].elevation, op[pe].elevation) else {
+                return false;
+            };
+            if b - a > -self.rise * 0.5 {
+                return false;
+            }
+            let seg = &op[ps..=pe];
+            let arc = crate::matching::calculate_route_distance(seg);
+            let chord = crate::geo_utils::haversine_distance(&seg[0], &seg[seg.len() - 1]);
+            arc > 1.0 && chord / arc >= tun.lift_min_straight
+        })
     }
 }
 
@@ -1335,9 +1399,9 @@ fn build_coverage_grid_from(
             )
         }
         _ => (
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
             0,
             GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         ),
@@ -1382,9 +1446,9 @@ fn build_coverage_grid_from(
 fn fold_track_into_grid(
     grid: &CellGrid,
     fine: &CellGrid,
-    cell_tracks: &mut HashMap<Cell, HashSet<u32>>,
-    cell_ends: &mut HashMap<Cell, HashSet<u32>>,
-    cell_passes: &mut HashMap<Cell, HashMap<u32, u8>>,
+    cell_tracks: &mut CellMap<TrackSet>,
+    cell_ends: &mut CellMap<TrackSet>,
+    cell_passes: &mut CellMap<FastMap<u32, u8>>,
     t: u32,
     pts: &[GpsPoint],
     keep_t: &[(usize, usize)],
@@ -1396,20 +1460,19 @@ fn fold_track_into_grid(
 
     // Fine-cell pass counting; each fine cell remembers the
     // partition cell it first appeared in.
-    let mut scratch: HashMap<Cell, (Cell, PassScratch)> = HashMap::new();
+    let mut scratch: CellMap<(Cell, PassScratch)> = Default::default();
     let mut fine_seq = 0usize;
     let mut visit_fine = |fc: Cell, pc: Cell, ele: Option<f64>, seq: usize| match scratch.entry(fc)
     {
         std::collections::hash_map::Entry::Occupied(mut e) => {
             let (_, sc) = e.get_mut();
             if seq - sc.last_seq > tun.pass_away_cells {
-                match sc
-                    .levels
-                    .iter_mut()
+                match std::iter::once(&mut sc.first)
+                    .chain(sc.rest.iter_mut())
                     .find(|(lvl, _)| same_elevation_level(*lvl, ele, tun.ele_level_tol_m))
                 {
                     Some((_, n)) => *n = (*n + 1).min(PASS_CLASS_MAX),
-                    None => sc.levels.push((ele, 1)),
+                    None => sc.rest.push((ele, 1)),
                 }
             }
             sc.last_seq = seq;
@@ -1419,7 +1482,8 @@ fn fold_track_into_grid(
                 pc,
                 PassScratch {
                     last_seq: seq,
-                    levels: vec![(ele, 1)],
+                    first: (ele, 1),
+                    rest: Vec::new(),
                 },
             ));
         }
@@ -1459,14 +1523,14 @@ fn fold_track_into_grid(
             }
             if b != prev {
                 // Bresenham covers GPS gaps that skip cells.
-                for c in bresenham_cells(prev, b).into_iter().skip(1) {
+                for c in bresenham_iter(prev, b).skip(1) {
                     cell_tracks.entry(c).or_default().insert(t);
                 }
                 prev = b;
             }
             let bf = fine.cell_of(w[1].latitude, w[1].longitude);
             if bf != prev_fine {
-                for fc in bresenham_cells(prev_fine, bf).into_iter().skip(1) {
+                for fc in bresenham_iter(prev_fine, bf).skip(1) {
                     fine_seq += 1;
                     visit_fine(fc, prev, w[1].elevation, fine_seq);
                 }
@@ -1478,11 +1542,11 @@ fn fold_track_into_grid(
     // Aggregate: a partition cell's class for this track is the mode
     // of its fine-cell classes (ties to the lower class), so one
     // double-clipped fine cell can't relabel a whole corridor cell.
-    let mut per_cell: HashMap<Cell, [u32; PASS_CLASS_MAX as usize]> = HashMap::new();
+    let mut per_cell: CellMap<[u32; PASS_CLASS_MAX as usize]> = Default::default();
     // Counts per cell, and addition does not care about arrival order.
     #[allow(clippy::iter_over_hash_type)]
     for (_, (pc, sc)) in scratch {
-        let class = sc.levels.iter().map(|&(_, n)| n).max().unwrap_or(1);
+        let class = sc.rest.iter().map(|&(_, n)| n).fold(sc.first.1, u8::max);
         per_cell.entry(pc).or_default()[(class - 1) as usize] += 1;
     }
     // Each cell's mode is computed and stored independently of the others.
@@ -1501,7 +1565,7 @@ fn fold_track_into_grid(
 /// Near-identical traffic test: mutual containment ≥ `same_traffic`,
 /// with one-track absolute slack so low-traffic corridors don't
 /// fragment on a single wobbled GPS trace.
-fn same_traffic_sets(a: &HashSet<u32>, b: &HashSet<u32>, same_traffic: f64) -> bool {
+fn same_traffic_sets(a: &TrackSet, b: &TrackSet, same_traffic: f64) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
     }
@@ -1566,13 +1630,18 @@ fn pass_classes_agree(coverage: &CoverageGrid, a: Cell, b: Cell, divergence: f64
 /// covered ground back at its closing point.
 ///
 /// The first pass only. [`simple_pass_ranges`] yields every one.
-fn simple_pass_range(pts: &[GpsPoint], fine: &CellGrid, tun: &Tunables) -> (usize, usize) {
+fn simple_pass_range(
+    pts: &[GpsPoint],
+    fine: &CellGrid,
+    tun: &Tunables,
+    visited: &mut CellMap<PassLevels>,
+) -> (usize, usize) {
     if pts.len() < 4 {
         return (0, pts.len());
     }
 
-    // Per fine cell, one (last-touch event, elevation) entry per level.
-    let mut visited: HashMap<Cell, Vec<(usize, Option<f64>)>> = HashMap::new();
+    visited.clear();
+    visited.reserve(pts.len());
     let mut prev_cell: Option<Cell> = None;
     let mut evt = 0usize;
     // Point index of each re-entry among the last pass_window cell events.
@@ -1591,7 +1660,7 @@ fn simple_pass_range(pts: &[GpsPoint], fine: &CellGrid, tun: &Tunables) -> (usiz
         evt += 1;
 
         let mut reentry = false;
-        for dy in -tun.reach..=tun.reach {
+        'scan: for dy in -tun.reach..=tun.reach {
             for dx in -tun.reach..=tun.reach {
                 if let Some(levels) = visited.get(&(c.0 + dy, c.1 + dx))
                     && levels.iter().any(|&(last, ele)| {
@@ -1599,6 +1668,7 @@ fn simple_pass_range(pts: &[GpsPoint], fine: &CellGrid, tun: &Tunables) -> (usiz
                     })
                 {
                     reentry = true;
+                    break 'scan;
                 }
             }
         }
@@ -1612,17 +1682,51 @@ fn simple_pass_range(pts: &[GpsPoint], fine: &CellGrid, tun: &Tunables) -> (usiz
             return (0, cut);
         }
 
-        let levels = visited.entry(c).or_default();
-        match levels
-            .iter_mut()
-            .find(|(_, ele)| same_level(*ele, p.elevation))
-        {
-            Some(level) => level.0 = evt,
-            None => levels.push((evt, p.elevation)),
+        match visited.entry(c) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(PassLevels {
+                    first: (evt, p.elevation),
+                    more: Vec::new(),
+                });
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                o.get_mut().touch(evt, p.elevation, same_level);
+            }
         }
     }
 
     (0, pts.len())
+}
+
+/// One fine cell's (last-touch event, elevation) entry per level, in the
+/// order the levels were first seen. Most cells only ever hold one level,
+/// so the first sits inline and the rest allocate only when they appear.
+struct PassLevels {
+    first: (usize, Option<f64>),
+    more: Vec<(usize, Option<f64>)>,
+}
+
+impl PassLevels {
+    fn iter(&self) -> impl Iterator<Item = &(usize, Option<f64>)> {
+        std::iter::once(&self.first).chain(&self.more)
+    }
+
+    /// Refresh the first level matching `ele`, in first-seen order, or add one.
+    fn touch(
+        &mut self,
+        evt: usize,
+        ele: Option<f64>,
+        same_level: impl Fn(Option<f64>, Option<f64>) -> bool,
+    ) {
+        if same_level(self.first.1, ele) {
+            self.first.0 = evt;
+            return;
+        }
+        match self.more.iter_mut().find(|(_, e)| same_level(*e, ele)) {
+            Some(level) => level.0 = evt,
+            None => self.more.push((evt, ele)),
+        }
+    }
 }
 
 /// Every simple pass in a stretch, resuming after each cut.
@@ -1637,9 +1741,11 @@ fn simple_pass_range(pts: &[GpsPoint], fine: &CellGrid, tun: &Tunables) -> (usiz
 fn simple_pass_ranges(pts: &[GpsPoint], fine: &CellGrid, tun: &Tunables) -> Vec<(usize, usize)> {
     let ref_lat = pts.iter().map(|p| p.latitude).fold(f64::MIN, f64::max);
     let mut out: Vec<(usize, usize)> = Vec::new();
+    // One map across resumes, so each resume reuses the last one's buckets.
+    let mut visited = CellMap::default();
     let mut base = 0usize;
     while base + 1 < pts.len() {
-        let (s, e) = simple_pass_range(&pts[base..], fine, tun);
+        let (s, e) = simple_pass_range(&pts[base..], fine, tun, &mut visited);
         // A cut at the very start would not advance; treat it as the end
         // of usable ground rather than looping on it.
         if e <= s + 1 {
@@ -1649,9 +1755,7 @@ fn simple_pass_ranges(pts: &[GpsPoint], fine: &CellGrid, tun: &Tunables) -> Vec<
         match out.last_mut() {
             Some(prev) => {
                 let reach = RunReach::new(&pts[next.0..next.1], ref_lat, GROUND_TOL_M);
-                let prev_pts = &pts[prev.0..prev.1];
-                let covered = prev_pts.iter().filter(|p| reach.near(p)).count();
-                if 2 * covered >= prev_pts.len() {
+                if covers_majority(&pts[prev.0..prev.1], &reach) {
                     out.push(next);
                 } else {
                     prev.1 = next.1;
@@ -1664,10 +1768,29 @@ fn simple_pass_ranges(pts: &[GpsPoint], fine: &CellGrid, tun: &Tunables) -> Vec<
     out
 }
 
+/// Whether `reach` covers at least half of `prev`. Stops probing once the
+/// count is settled either way, since each probe is a grid search.
+fn covers_majority(prev: &[GpsPoint], reach: &RunReach) -> bool {
+    let len = prev.len();
+    let mut covered = 0usize;
+    for (k, p) in prev.iter().enumerate() {
+        if 2 * covered >= len {
+            return true;
+        }
+        if 2 * (covered + (len - k)) < len {
+            return false;
+        }
+        if reach.near(p) {
+            covered += 1;
+        }
+    }
+    2 * covered >= len
+}
+
 /// A maximal same-traffic stretch of corridor.
 struct Supernode {
     cells: Vec<Cell>,
-    tracks: HashSet<u32>,
+    tracks: TrackSet,
 }
 
 /// Partition hot cells into same-traffic components.
@@ -1714,10 +1837,9 @@ fn partition_by(
     hot_cells: &[Cell],
     coverage: &CoverageGrid,
     same_traffic: f64,
-    join: impl Fn(&HashSet<u32>, &HashSet<u32>) -> bool,
+    join: impl Fn(&TrackSet, &TrackSet) -> bool,
 ) -> Vec<Supernode> {
-    let index_of: HashMap<Cell, usize> =
-        hot_cells.iter().enumerate().map(|(i, c)| (*c, i)).collect();
+    let index_of: CellMap<usize> = hot_cells.iter().enumerate().map(|(i, c)| (*c, i)).collect();
     let mut uf: UnionFind<usize> = UnionFind::with_capacity(hot_cells.len());
 
     for (i, cell) in hot_cells.iter().enumerate() {
@@ -1749,7 +1871,7 @@ fn partition_by(
         .into_values()
         .map(|mut cells| {
             cells.sort_unstable();
-            let mut tracks: HashSet<u32> = HashSet::new();
+            let mut tracks: TrackSet = Default::default();
             for c in &cells {
                 tracks.extend(coverage.cell_tracks[c].iter().copied());
             }
@@ -1768,7 +1890,7 @@ fn regroup(supernodes: Vec<Supernode>, uf: &mut UnionFind<usize>) -> Vec<Superno
     for (i, s) in supernodes.into_iter().enumerate() {
         let entry = grouped.entry(uf.find(&i)).or_insert_with(|| Supernode {
             cells: Vec::new(),
-            tracks: HashSet::new(),
+            tracks: Default::default(),
         });
         entry.cells.extend(s.cells);
         entry.tracks.extend(s.tracks);
@@ -1781,7 +1903,7 @@ fn regroup(supernodes: Vec<Supernode>, uf: &mut UnionFind<usize>) -> Vec<Superno
     merged
 }
 
-fn cell_owners(supernodes: &[Supernode]) -> HashMap<Cell, usize> {
+fn cell_owners(supernodes: &[Supernode]) -> CellMap<usize> {
     supernodes
         .iter()
         .enumerate()
@@ -1793,7 +1915,7 @@ fn cell_owners(supernodes: &[Supernode]) -> HashMap<Cell, usize> {
 /// stored as (cell in lower-index component, cell in higher-index one).
 fn pair_boundaries(
     supernodes: &[Supernode],
-    owner: &HashMap<Cell, usize>,
+    owner: &CellMap<usize>,
 ) -> HashMap<(usize, usize), Vec<(Cell, Cell)>> {
     let mut boundary: HashMap<(usize, usize), Vec<(Cell, Cell)>> = HashMap::new();
     for (i, s) in supernodes.iter().enumerate() {
@@ -1863,8 +1985,8 @@ fn is_usage_boundary(shared: usize, mismatch: usize) -> bool {
 /// attrition (traffic shed one track at a time along the corridor)
 /// never trips it, each join's local sets stay within the slack.
 fn traffic_cliff(pairs: &[(Cell, Cell)], coverage: &CoverageGrid) -> Option<(u32, u32)> {
-    let mut la: HashSet<u32> = HashSet::new();
-    let mut lb: HashSet<u32> = HashSet::new();
+    let mut la: TrackSet = Default::default();
+    let mut lb: TrackSet = Default::default();
     for &(ca, cb) in pairs {
         if let Some(t) = coverage.cell_tracks.get(&ca) {
             la.extend(t.iter().copied());
@@ -1899,10 +2021,10 @@ fn branch_collecting_leavers(
     a: usize,
     b: usize,
     supernodes: &[Supernode],
-    owner: &HashMap<Cell, usize>,
+    owner: &CellMap<usize>,
     pairs: &[(Cell, Cell)],
     section_worthy: &[bool],
-    leavers: &HashSet<u32>,
+    leavers: &TrackSet,
     needed: f64,
 ) -> Option<Vec<u32>> {
     let mut third: HashSet<usize> = HashSet::new();
@@ -1947,10 +2069,10 @@ fn branch_collecting_leavers(
 fn terminus_at_join(
     pairs: &[(Cell, Cell)],
     coverage: &CoverageGrid,
-    leavers: &HashSet<u32>,
+    leavers: &TrackSet,
     needed: f64,
 ) -> Option<u32> {
-    let mut ending: HashSet<u32> = HashSet::new();
+    let mut ending: TrackSet = Default::default();
     for &(ca, cb) in pairs {
         for c in [ca, cb] {
             if let Some(t) = coverage.cell_ends.get(&c) {
@@ -2021,7 +2143,7 @@ fn explain_join(
     b: usize,
     pairs: &[(Cell, Cell)],
     supernodes: &[Supernode],
-    owner: &HashMap<Cell, usize>,
+    owner: &CellMap<usize>,
     tracks: &[(&str, &[GpsPoint])],
     coverage: &CoverageGrid,
     divergence: f64,
@@ -2041,7 +2163,7 @@ fn explain_join(
     if !section_worthy[a] || !section_worthy[b] {
         return None;
     }
-    let through: HashSet<u32> = supernodes[a]
+    let through: TrackSet = supernodes[a]
         .tracks
         .intersection(&supernodes[b].tracks)
         .copied()
@@ -2049,7 +2171,7 @@ fn explain_join(
     if through.is_empty() {
         return None;
     }
-    let leavers: HashSet<u32> = supernodes[a]
+    let leavers: TrackSet = supernodes[a]
         .tracks
         .symmetric_difference(&supernodes[b].tracks)
         .copied()
@@ -2129,7 +2251,7 @@ fn merge_non_fork_boundaries(
 
         // Traffic that actually continues through the join, and the
         // traffic that leaves at it.
-        let through: HashSet<u32> = supernodes[a]
+        let through: TrackSet = supernodes[a]
             .tracks
             .intersection(&supernodes[b].tracks)
             .copied()
@@ -2152,7 +2274,7 @@ fn merge_non_fork_boundaries(
             }
             continue;
         }
-        let leavers: HashSet<u32> = supernodes[a]
+        let leavers: TrackSet = supernodes[a]
             .tracks
             .symmetric_difference(&supernodes[b].tracks)
             .copied()
@@ -2253,7 +2375,7 @@ fn self_pass_marks(pts: &[GpsPoint], near: f64, gap: f64) -> Vec<bool> {
     }
     let near2 = near * near;
     let key = |x: f64, y: f64| ((x / near).floor() as i32, (y / near).floor() as i32);
-    let mut grid: HashMap<(i32, i32), Vec<(f64, f64)>> = HashMap::new();
+    let mut grid: CellMap<Vec<(f64, f64)>> = Default::default();
     let mut lag = 0usize;
     for i in 0..pts.len() {
         while lag < i && cum[i] - cum[lag] >= gap {
@@ -2349,7 +2471,7 @@ fn out_and_back_marks(pts: &[GpsPoint], near: f64, gap: f64) -> Vec<bool> {
     let hd: Vec<(f64, f64)> = (0..xy.len()).map(hdg).collect();
     let near2 = near * near;
     let key = |x: f64, y: f64| ((x / near).floor() as i32, (y / near).floor() as i32);
-    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    let mut grid: CellMap<Vec<usize>> = Default::default();
     for (i, &(x, y)) in xy.iter().enumerate() {
         grid.entry(key(x, y)).or_default().push(i);
     }
@@ -2503,8 +2625,9 @@ fn portions_for(
     cell_size: f64,
     tun: &Tunables,
 ) -> Vec<Portion> {
-    let core: HashSet<Cell> = node.cells.iter().copied().collect();
-    let mut cell_set: HashSet<Cell> = HashSet::with_capacity(node.cells.len() * 9);
+    let core: CellSet = node.cells.iter().copied().collect();
+    let mut cell_set: CellSet =
+        FastSet::with_capacity_and_hasher(node.cells.len() * 9, Default::default());
     for c in &node.cells {
         for dy in -1..=1i32 {
             for dx in -1..=1i32 {
@@ -2555,8 +2678,8 @@ fn portions_for(
 fn track_portions(
     pts: &[GpsPoint],
     keep: &[(usize, usize)],
-    core: &HashSet<Cell>,
-    cell_set: &HashSet<Cell>,
+    core: &CellSet,
+    cell_set: &CellSet,
     grid: &CellGrid,
     pass_grid: &CellGrid,
     cell_size: f64,
@@ -2663,7 +2786,7 @@ pub(super) struct LineMatcher {
     pass_grid: CellGrid,
     /// The line's cells grown by the lateral tolerance and one ring of
     /// jitter: where a candidate pass is looked for.
-    dilated: HashSet<Cell>,
+    dilated: CellSet,
     /// The line's segments, asked whether a pass point is on the ground.
     line_index: SegmentIndex,
     /// The tolerance a pass runs within, and the cell of `line_index`.
@@ -2675,9 +2798,10 @@ pub(super) struct LineMatcher {
 }
 
 /// `cells` and every cell within `rings` cells of one, square rings.
-fn grow_cells(cells: &HashSet<Cell>, rings: i32) -> HashSet<Cell> {
+fn grow_cells(cells: &CellSet, rings: i32) -> CellSet {
     let side = (2 * rings + 1) as usize;
-    let mut grown: HashSet<Cell> = HashSet::with_capacity(cells.len() * side * side);
+    let mut grown: CellSet =
+        FastSet::with_capacity_and_hasher(cells.len() * side * side, Default::default());
     // Builds a set, so only membership survives.
     #[allow(clippy::iter_over_hash_type)]
     for c in cells {
@@ -2712,7 +2836,7 @@ impl LineMatcher {
             _ => 0.0,
         };
         let grid = CellGrid::new(cell_size, ref_lat);
-        let mut core: HashSet<Cell> = HashSet::new();
+        let mut core: CellSet = Default::default();
         for w in line.windows(2) {
             let a = grid.cell_of(w[0].latitude, w[0].longitude);
             let b = grid.cell_of(w[1].latitude, w[1].longitude);
@@ -2750,7 +2874,11 @@ impl LineMatcher {
         if self.stations.is_empty() {
             return out;
         }
+        let closed = crate::geo_utils::haversine_distance(&self.first, &self.last) <= GROUND_TOL_M;
         for (run_s, run_e, _) in runs_in_cells(track, &self.dilated, &self.grid) {
+            // The look-back and the remainder search revisit the same points,
+            // and every range they search lies inside this run.
+            let mut near = NearMemo::new(run_s, run_e);
             // The splitter cuts a turnaround once the return has re-entered
             // ground the pass already covered, a few points past the turn.
             // A pass straight after a counted one starts where that one was
@@ -2770,7 +2898,7 @@ impl LineMatcher {
                     _ => uncounted_from.unwrap_or(start),
                 };
                 counted_to = None;
-                let found = self.passes_within(track, from, end, false);
+                let found = self.passes_within(track, from, end, false, closed, &mut near);
                 let counted = !found.is_empty();
                 if let Some(&(_, last_end)) = found.last() {
                     counted_to = Some((end, last_end));
@@ -2797,11 +2925,25 @@ impl LineMatcher {
         start: usize,
         end: usize,
         remainder: bool,
+        closed: bool,
+        near: &mut NearMemo,
     ) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
-        for (s, e) in self.ground_runs(track, start, end) {
-            if self.covers_line(&track[s..e]) && self.reaches_both_ends(track, s, e) {
-                let pass = self.trim_to_ends(track, s, e);
+        for (s, e) in self.ground_runs(track, start, end, near) {
+            if !self.covers_line(&track[s..e]) {
+                continue;
+            }
+            let (a, b) = self.nearest_ends(track, s, e);
+            // A run nearest both ends at one point only approaches the line:
+            // a wide tolerance lets it cover a short line from one end. A
+            // closed line's ends are one place, so any run qualifies and a
+            // lap keeps the run it came with.
+            if closed || a != b {
+                let pass = if closed {
+                    (s, e)
+                } else {
+                    (a.min(b), a.max(b) + 1)
+                };
                 // A stretch set aside by a trim counts only when it comes
                 // within the ground tolerance of both of the line's ends: a
                 // wide lateral tolerance lets part of a leg cover the whole
@@ -2809,9 +2951,9 @@ impl LineMatcher {
                 if remainder && !self.ends_within_tolerance(track, pass) {
                     continue;
                 }
-                out.extend(self.passes_within(track, s, pass.0, true));
+                out.extend(self.passes_within(track, s, pass.0, true, closed, near));
                 out.push(pass);
-                out.extend(self.passes_within(track, pass.1, e, true));
+                out.extend(self.passes_within(track, pass.1, e, true, closed, near));
             }
         }
         out
@@ -2831,63 +2973,66 @@ impl LineMatcher {
     }
 
     /// The runs of `track[start..end]` within the tolerance of the line.
-    fn ground_runs(&self, track: &[GpsPoint], start: usize, end: usize) -> Vec<(usize, usize)> {
-        ground_runs(&track[start..end], |p| self.line_index.near(p))
-            .into_iter()
-            .map(|(s, e)| (start + s, start + e))
-            .collect()
+    fn ground_runs(
+        &self,
+        track: &[GpsPoint],
+        start: usize,
+        end: usize,
+        near: &mut NearMemo,
+    ) -> Vec<(usize, usize)> {
+        ground_runs_by(end - start, |i| {
+            near.get(start + i, || self.line_index.near(&track[start + i]))
+        })
+        .into_iter()
+        .map(|(s, e)| (start + s, start + e))
+        .collect()
     }
 
     /// Whether every station of the line lies within the tolerance of the
     /// run, so the run reaches both ends and runs between them. A tolerance
     /// wider than the line makes this vacuous, since one point near the
-    /// line then covers it: [`Self::reaches_both_ends`] is the guard.
+    /// line then covers it: [`Self::nearest_ends`] is the guard.
     fn covers_line(&self, run: &[GpsPoint]) -> bool {
         let reach = RunReach::new(run, self.ref_lat, self.tol_m);
         self.stations.iter().all(|p| reach.near(p))
     }
 
-    /// Whether `track[s..e]` comes nearest the line's two ends at two
-    /// different points, so it runs from one to the other. A stretch that
-    /// only approaches the line's first end lies within a wide tolerance of
-    /// a short line's far end too and covers it, yet is nearest both ends at
-    /// its last point. A closed line's ends are one place, so any run
-    /// qualifies.
-    fn reaches_both_ends(&self, track: &[GpsPoint], s: usize, e: usize) -> bool {
-        if crate::geo_utils::haversine_distance(&self.first, &self.last) <= GROUND_TOL_M {
-            return true;
+    /// The points of `track[s..e]` nearest the line's first and last
+    /// points, the earliest on a tie. Each distance is taken once.
+    fn nearest_ends(&self, track: &[GpsPoint], s: usize, e: usize) -> (usize, usize) {
+        let (mut a, mut b) = (s, s);
+        let (mut da, mut db) = (f64::INFINITY, f64::INFINITY);
+        for (i, p) in track.iter().enumerate().take(e).skip(s) {
+            let d = crate::geo_utils::haversine_distance(p, &self.first);
+            if i == s || d.total_cmp(&da).is_lt() {
+                (a, da) = (i, d);
+            }
+            let d = crate::geo_utils::haversine_distance(p, &self.last);
+            if i == s || d.total_cmp(&db).is_lt() {
+                (b, db) = (i, d);
+            }
         }
-        let nearest = |target: &GpsPoint| {
-            (s..e).min_by(|&a, &b| {
-                let da = crate::geo_utils::haversine_distance(&track[a], target);
-                let db = crate::geo_utils::haversine_distance(&track[b], target);
-                da.total_cmp(&db)
-            })
-        };
-        nearest(&self.first) != nearest(&self.last)
+        (a, b)
+    }
+}
+
+/// Whether each point of one candidate run lies on a line's ground, asked
+/// at most once per point.
+struct NearMemo {
+    base: usize,
+    marks: Vec<Option<bool>>,
+}
+
+impl NearMemo {
+    fn new(start: usize, end: usize) -> Self {
+        Self {
+            base: start,
+            marks: vec![None; end - start],
+        }
     }
 
-    /// `track[s..e]` trimmed to its points nearest the line's first and
-    /// last points. A closed line's two ends lie within [`GROUND_TOL_M`]
-    /// of each other, one place, so a lap keeps the run it came with.
-    fn trim_to_ends(&self, track: &[GpsPoint], s: usize, e: usize) -> (usize, usize) {
-        let nearest = |target: &GpsPoint| {
-            (s..e)
-                .min_by(|&a, &b| {
-                    let da = crate::geo_utils::haversine_distance(&track[a], target);
-                    let db = crate::geo_utils::haversine_distance(&track[b], target);
-                    da.total_cmp(&db)
-                })
-                .unwrap_or(s)
-        };
-        let (a, b) = (nearest(&self.first), nearest(&self.last));
-        let (lo, hi) = (a.min(b), a.max(b));
-        if hi == lo || crate::geo_utils::haversine_distance(&self.first, &self.last) <= GROUND_TOL_M
-        {
-            (s, e)
-        } else {
-            (lo, hi + 1)
-        }
+    fn get(&mut self, i: usize, near: impl FnOnce() -> bool) -> bool {
+        *self.marks[i - self.base].get_or_insert_with(near)
     }
 }
 
@@ -2907,15 +3052,9 @@ fn portions_for_memo(
     cell_size: f64,
     tun: &Tunables,
 ) -> Vec<Portion> {
-    let core: HashSet<Cell> = node.cells.iter().copied().collect();
-    let mut cell_set: HashSet<Cell> = HashSet::with_capacity(node.cells.len() * 9);
-    for c in &node.cells {
-        for dy in -1..=1i32 {
-            for dx in -1..=1i32 {
-                cell_set.insert((c.0 + dy, c.1 + dx));
-            }
-        }
-    }
+    // A fully warm node never reads its cell sets, so they wait for the
+    // first track that misses `node_portions`.
+    let mut sets: Option<(CellSet, CellSet)> = None;
     let pass_grid = CellGrid::new(cell_size / tun.pass_subgrid, coverage.ref_lat);
 
     let mut t_indices: Vec<u32> = node.tracks.iter().copied().collect();
@@ -2929,7 +3068,14 @@ fn portions_for_memo(
     cells_sorted.sort_unstable();
     let node_id = leaves.node_sets.id(cells_sorted);
 
+    // Pass 1 does every lookup and intern in track order. Writes wait for
+    // pass 3, so a key an earlier track will insert resolves through the
+    // pending maps exactly as the serial lookup would have hit it.
     let mut portions: Vec<Portion> = Vec::new();
+    let mut steps: Vec<PortionStep> = Vec::new();
+    let mut misses: Vec<(Option<TrackPortionKey>, u32)> = Vec::new();
+    let mut pending_node: HashMap<TrackPortionKey, usize> = HashMap::new();
+    let mut pending_key: HashMap<TrackPortionKey, usize> = HashMap::new();
     #[cfg(feature = "profile")]
     let (mut pfm_pairs, mut pfm_miss, mut pfm_l2) = (0usize, 0usize, 0usize);
     #[cfg(feature = "profile")]
@@ -2951,15 +3097,24 @@ fn portions_for_memo(
             max_len_bits: config.max_section_length.to_bits(),
         };
         if let Some(hit) = leaves.node_portions.get(&node_key) {
-            for &(ps, pe, dist) in hit {
-                portions.push((t_idx as usize, ps, pe, dist));
+            if steps.is_empty() {
+                for &(ps, pe, dist) in hit {
+                    portions.push((t_idx as usize, ps, pe, dist));
+                }
+            } else {
+                steps.push(PortionStep::Ready(t_idx, hit.clone()));
             }
+            continue;
+        }
+        if let Some(&earlier) = pending_node.get(&node_key) {
+            steps.push(PortionStep::Same(t_idx, earlier));
             continue;
         }
         #[cfg(feature = "profile")]
         {
             pfm_l2 += 1;
         }
+        let (core, cell_set) = sets.get_or_insert_with(|| node_cell_sets(node));
         let local: Vec<(Cell, bool)> = {
             let footprint = leaves
                 .footprints
@@ -2968,15 +3123,7 @@ fn portions_for_memo(
                     ref_lat_bits: coverage.ref_lat.to_bits(),
                     cell_size_bits: cell_size.to_bits(),
                 })
-                .or_insert_with(|| {
-                    let mut cells: Vec<Cell> = pts
-                        .iter()
-                        .map(|p| coverage.grid.cell_of(p.latitude, p.longitude))
-                        .collect();
-                    cells.sort_unstable();
-                    cells.dedup();
-                    cells
-                });
+                .or_insert_with(|| track_footprint(pts, &coverage.grid));
             footprint
                 .iter()
                 .filter(|c| cell_set.contains(c))
@@ -2993,32 +3140,82 @@ fn portions_for_memo(
             min_len_bits: config.min_section_length.to_bits(),
             max_len_bits: config.max_section_length.to_bits(),
         };
-        let cuts = match leaves.track_portions.get(&key) {
-            Some(hit) => hit.clone(),
-            None => {
-                #[cfg(feature = "profile")]
-                {
-                    pfm_miss += 1;
-                }
-                let fresh = track_portions(
-                    pts,
+        let cut = if let Some(hit) = leaves.track_portions.get(&key) {
+            PortionCut::Hit(hit.clone())
+        } else if let Some(&m) = pending_key.get(&key) {
+            PortionCut::Miss(m, false)
+        } else {
+            #[cfg(feature = "profile")]
+            {
+                pfm_miss += 1;
+            }
+            let m = misses.len();
+            pending_key.insert(key.clone(), m);
+            misses.push((Some(key), t_idx));
+            PortionCut::Miss(m, true)
+        };
+        pending_node.insert(node_key.clone(), steps.len());
+        steps.push(PortionStep::Cut(t_idx, node_key, cut));
+    }
+
+    // Pass 2: each miss is pure in its own track, so they run side by side.
+    let fresh: Vec<Vec<(usize, usize, f64)>> = match &sets {
+        Some((core, cell_set)) if !misses.is_empty() => {
+            let cut_one = |&(_, t_idx): &(Option<TrackPortionKey>, u32)| {
+                track_portions(
+                    sport_tracks[t_idx as usize].1,
                     &coverage.keep[t_idx as usize],
-                    &core,
-                    &cell_set,
+                    core,
+                    cell_set,
                     &coverage.grid,
                     &pass_grid,
                     cell_size,
                     config,
                     tun,
-                );
-                leaves.track_portions.insert(key, fresh.clone());
-                fresh
+                )
+            };
+            #[cfg(feature = "parallel")]
+            {
+                use rayon::prelude::*;
+                if misses.len() >= PORTION_MISS_PAR_MIN {
+                    misses.par_iter().map(cut_one).collect()
+                } else {
+                    misses.iter().map(cut_one).collect()
+                }
+            }
+            #[cfg(not(feature = "parallel"))]
+            {
+                misses.iter().map(cut_one).collect()
+            }
+        }
+        _ => Vec::new(),
+    };
+
+    // Pass 3 writes the memos and the portions in the serial order.
+    let mut resolved: Vec<Vec<(usize, usize, f64)>> = Vec::with_capacity(steps.len());
+    for step in steps {
+        let (t_idx, cuts) = match step {
+            PortionStep::Ready(t_idx, cuts) => (t_idx, cuts),
+            PortionStep::Same(t_idx, earlier) => (t_idx, resolved[earlier].clone()),
+            PortionStep::Cut(t_idx, node_key, cut) => {
+                let cuts = match cut {
+                    PortionCut::Hit(cuts) => cuts,
+                    PortionCut::Miss(m, first) => {
+                        if first {
+                            let key = misses[m].0.take().expect("miss key taken once");
+                            leaves.track_portions.insert(key, fresh[m].clone());
+                        }
+                        fresh[m].clone()
+                    }
+                };
+                leaves.node_portions.insert(node_key, cuts.clone());
+                (t_idx, cuts)
             }
         };
-        leaves.node_portions.insert(node_key, cuts.clone());
-        for (ps, pe, dist) in cuts {
+        for &(ps, pe, dist) in &cuts {
             portions.push((t_idx as usize, ps, pe, dist));
         }
+        resolved.push(cuts);
     }
     #[cfg(feature = "profile")]
     {
@@ -3029,6 +3226,61 @@ fn portions_for_memo(
         eprintln!("PROFILE pfm_us {}", t_pfm.elapsed().as_micros());
     }
     portions
+}
+
+/// Below this many misses a node cuts its tracks inline: the rayon
+/// fan-out costs more than it saves.
+#[cfg(feature = "parallel")]
+const PORTION_MISS_PAR_MIN: usize = 4;
+
+/// One track's place in [`portions_for_memo`]'s serial order, held until
+/// the deferred cuts are in.
+enum PortionStep {
+    Ready(u32, Vec<(usize, usize, f64)>),
+    /// The same node key as an earlier step, which the serial walk would
+    /// have found already inserted.
+    Same(u32, usize),
+    Cut(u32, TrackPortionKey, PortionCut),
+}
+
+enum PortionCut {
+    Hit(Vec<(usize, usize, f64)>),
+    /// An index into the misses, and whether this step is the one that
+    /// inserts it into `track_portions`.
+    Miss(usize, bool),
+}
+
+/// A node's core cells and the same cells dilated by one in every
+/// direction, the ground a crossing may wander over.
+fn node_cell_sets(node: &Supernode) -> (CellSet, CellSet) {
+    let core: CellSet = node.cells.iter().copied().collect();
+    let mut cell_set: CellSet =
+        FastSet::with_capacity_and_hasher(node.cells.len() * 9, Default::default());
+    for c in &node.cells {
+        for dy in -1..=1i32 {
+            for dx in -1..=1i32 {
+                cell_set.insert((c.0 + dy, c.1 + dx));
+            }
+        }
+    }
+    (core, cell_set)
+}
+
+/// The sorted distinct cells a track's points fall in. Consecutive points
+/// mostly share a cell, so skipping repeats keeps the scratch small, and
+/// the memo keeps it for the cache's life, so it is held at its length.
+fn track_footprint(pts: &[GpsPoint], grid: &CellGrid) -> Vec<Cell> {
+    let mut cells: Vec<Cell> = Vec::new();
+    for p in pts {
+        let c = grid.cell_of(p.latitude, p.longitude);
+        if cells.last() != Some(&c) {
+            cells.push(c);
+        }
+    }
+    cells.sort_unstable();
+    cells.dedup();
+    cells.shrink_to_fit();
+    cells
 }
 
 /// Tracks passing within ~2 cells of the component: the population
@@ -3051,7 +3303,8 @@ fn opportunity(leaves: &mut LeafMemos, node: &Supernode, coverage: &CoverageGrid
     let total = coverage.track_ids.len();
     // Neighbourhoods overlap heavily along a corridor; each cell is read
     // once, the union is the same.
-    let mut seen: HashSet<Cell> = HashSet::with_capacity(node.cells.len() * 25);
+    let mut seen: CellSet =
+        FastSet::with_capacity_and_hasher(node.cells.len() * 25, Default::default());
     for c in &node.cells {
         for dy in -2..=2i32 {
             for dx in -2..=2i32 {
@@ -3080,7 +3333,7 @@ fn opportunity(leaves: &mut LeafMemos, node: &Supernode, coverage: &CoverageGrid
             n + joined
         }
         _ => {
-            let tracks: HashSet<u32> = seen
+            let tracks: TrackSet = seen
                 .iter()
                 .filter_map(|c| coverage.cell_tracks.get(c))
                 .flat_map(|ts| ts.iter().copied())
@@ -3198,11 +3451,16 @@ fn has_support_at(
 /// it, each ending at its last point on the ground. A run of one point is
 /// no run.
 fn ground_runs(points: &[GpsPoint], on_ground: impl Fn(&GpsPoint) -> bool) -> Vec<(usize, usize)> {
+    ground_runs_by(points.len(), |i| on_ground(&points[i]))
+}
+
+/// [`ground_runs`] over `len` points, each judged by its index.
+fn ground_runs_by(len: usize, mut on_ground: impl FnMut(usize) -> bool) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut open: Option<usize> = None;
     let mut last_near = 0;
-    for (i, p) in points.iter().enumerate() {
-        if on_ground(p) {
+    for i in 0..len {
+        if on_ground(i) {
             if open.is_none() {
                 open = Some(i);
             }
@@ -3362,7 +3620,7 @@ fn hairpin_turn(line: &[GpsPoint]) -> Option<usize> {
             (y / GROUND_TOL_M).floor() as i32,
         )
     };
-    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    let mut grid: CellMap<Vec<usize>> = Default::default();
     for (p, &k) in stations.iter().enumerate() {
         let (x, y) = xy(k);
         let h = heading(p);
@@ -3423,7 +3681,7 @@ fn runs_back_over(short: &[GpsPoint], long: &[GpsPoint]) -> bool {
             (y / GROUND_TOL_M).floor() as i32,
         )
     };
-    let mut grid: HashMap<(i32, i32), Vec<&GpsPoint>> = HashMap::new();
+    let mut grid: CellMap<Vec<&GpsPoint>> = Default::default();
     for p in long {
         grid.entry(cell(xy(p))).or_default().push(p);
     }
@@ -3576,7 +3834,7 @@ struct SegmentIndex {
     m_lat: f64,
     m_lng: f64,
     segments: Vec<((f64, f64), (f64, f64))>,
-    grid: HashMap<Cell, Vec<u32>>,
+    grid: CellMap<Vec<u32>>,
 }
 
 impl SegmentIndex {
@@ -3586,7 +3844,7 @@ impl SegmentIndex {
             m_lat: M_PER_DEG_LAT,
             m_lng: M_PER_DEG_LNG_EQUATOR * ref_lat.to_radians().cos(),
             segments: Vec::with_capacity(points.len().saturating_sub(1)),
-            grid: HashMap::new(),
+            grid: Default::default(),
         };
         let pairs: Vec<(GpsPoint, GpsPoint)> = match points {
             [p] => vec![(*p, *p)],
@@ -3786,9 +4044,9 @@ fn portion_point_index(
     sport_tracks: &[(&str, &[GpsPoint])],
     ref_lat: f64,
     cell_m: f64,
-) -> HashMap<Cell, Vec<(u32, f64, f64)>> {
+) -> CellMap<Vec<(u32, f64, f64)>> {
     let m_lng = M_PER_DEG_LNG_EQUATOR * ref_lat.to_radians().cos();
-    let mut idx: HashMap<Cell, Vec<(u32, f64, f64)>> = HashMap::new();
+    let mut idx: CellMap<Vec<(u32, f64, f64)>> = Default::default();
     for &(t, s, e, _) in portions {
         for p in &sport_tracks[t].1[s..e] {
             let c = (
@@ -3868,14 +4126,46 @@ fn run_samples(line: &[GpsPoint], ref_lat: f64) -> Vec<(f64, usize)> {
     out
 }
 
+/// Marks which tracks a query has already counted. A generation bump clears
+/// it in O(1), so a caller reuses one across many queries instead of
+/// allocating a set per sample.
+#[derive(Default)]
+struct TrackStamp {
+    marks: Vec<u32>,
+    generation: u32,
+}
+
+impl TrackStamp {
+    fn begin(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.marks.fill(0);
+            self.generation = 1;
+        }
+    }
+
+    fn seen(&self, t: u32) -> bool {
+        self.marks.get(t as usize) == Some(&self.generation)
+    }
+
+    fn mark(&mut self, t: u32) {
+        let t = t as usize;
+        if t >= self.marks.len() {
+            self.marks.resize(t + 1, 0);
+        }
+        self.marks[t] = self.generation;
+    }
+}
+
 /// Distinct tracks of `index` with a point within `near_m` of `p`, adding
 /// the point-distance tests made to `tests`.
 fn support_at(
     p: &GpsPoint,
-    index: &HashMap<Cell, Vec<(u32, f64, f64)>>,
+    index: &CellMap<Vec<(u32, f64, f64)>>,
     ref_lat: f64,
     near_m: f64,
     cell_m: f64,
+    stamp: &mut TrackStamp,
     tests: &mut usize,
 ) -> u32 {
     let m_lat = M_PER_DEG_LAT;
@@ -3886,20 +4176,27 @@ fn support_at(
         (p.latitude * m_lat / cell_m).floor() as i32,
         (p.longitude * m_lng / cell_m).floor() as i32,
     );
-    let mut sup: HashSet<u32> = HashSet::new();
+    stamp.begin();
+    let mut count = 0u32;
     for dy in -reach..=reach {
         for dx in -reach..=reach {
             if let Some(v) = index.get(&(c.0 + dy, c.1 + dx)) {
+                // The work counter keeps every point of the bucket, so it
+                // does not move when counted tracks skip their distance test.
                 *tests += v.len();
                 for &(t, lat, lng) in v {
+                    if stamp.seen(t) {
+                        continue;
+                    }
                     if ((lat * m_lat - px).powi(2) + (lng * m_lng - py).powi(2)).sqrt() < near_m {
-                        sup.insert(t);
+                        stamp.mark(t);
+                        count += 1;
                     }
                 }
             }
         }
     }
-    sup.len() as u32
+    count
 }
 
 /// The point-index range of a rendered line that keeps only its
@@ -3925,7 +4222,7 @@ fn support_at(
 /// counts, and occupied footprint keep the full portion.
 fn minority_end_clip(
     line: &[GpsPoint],
-    index: &HashMap<Cell, Vec<(u32, f64, f64)>>,
+    index: &CellMap<Vec<(u32, f64, f64)>>,
     ref_lat: f64,
     near_m: f64,
     cell_m: f64,
@@ -3945,6 +4242,7 @@ fn minority_end_clip(
     let m_lng = M_PER_DEG_LNG_EQUATOR * ref_lat.to_radians().cos();
     let reach = (near_m / cell_m).ceil() as i32;
     let mut samples: Vec<(usize, u32)> = Vec::new();
+    let mut stamp = TrackStamp::default();
     let mut acc = 0.0;
     let mut last = -STEP_M;
     for (i, p) in line.iter().enumerate() {
@@ -3959,21 +4257,26 @@ fn minority_end_clip(
             (p.latitude * m_lat / cell_m).floor() as i32,
             (p.longitude * m_lng / cell_m).floor() as i32,
         );
-        let mut near: HashSet<u32> = HashSet::new();
+        stamp.begin();
+        let mut near = 0u32;
         for dy in -reach..=reach {
             for dx in -reach..=reach {
                 if let Some(v) = index.get(&(c.0 + dy, c.1 + dx)) {
                     for &(t, la, ln) in v {
+                        if stamp.seen(t) {
+                            continue;
+                        }
                         if f64::hypot((p.latitude - la) * m_lat, (p.longitude - ln) * m_lng)
                             < near_m
                         {
-                            near.insert(t);
+                            stamp.mark(t);
+                            near += 1;
                         }
                     }
                 }
             }
         }
-        samples.push((i, near.len() as u32));
+        samples.push((i, near));
     }
     let n = samples.len();
     if n < 2 * MIN_RUN + 1 {
@@ -4035,7 +4338,7 @@ fn minority_end_clip(
 /// ends-only: mid-line support is rule B's business.
 fn support_end_clip(
     line: &[GpsPoint],
-    index: &HashMap<Cell, Vec<(u32, f64, f64)>>,
+    index: &CellMap<Vec<(u32, f64, f64)>>,
     ref_lat: f64,
     near_m: f64,
     cell_m: f64,
@@ -4050,6 +4353,7 @@ fn support_end_clip(
     let m_lng = M_PER_DEG_LNG_EQUATOR * ref_lat.to_radians().cos();
     let reach = (near_m / cell_m).ceil() as i32;
     let mut samples: Vec<(usize, u32)> = Vec::new();
+    let mut stamp = TrackStamp::default();
     let mut acc = 0.0;
     let mut last = -STEP_M;
     for (i, p) in line.iter().enumerate() {
@@ -4064,21 +4368,26 @@ fn support_end_clip(
             (p.latitude * m_lat / cell_m).floor() as i32,
             (p.longitude * m_lng / cell_m).floor() as i32,
         );
-        let mut near: HashSet<u32> = HashSet::new();
+        stamp.begin();
+        let mut near = 0u32;
         for dy in -reach..=reach {
             for dx in -reach..=reach {
                 if let Some(v) = index.get(&(c.0 + dy, c.1 + dx)) {
                     for &(t, la, ln) in v {
+                        if stamp.seen(t) {
+                            continue;
+                        }
                         if f64::hypot((p.latitude - la) * m_lat, (p.longitude - ln) * m_lng)
                             < near_m
                         {
-                            near.insert(t);
+                            stamp.mark(t);
+                            near += 1;
                         }
                     }
                 }
             }
         }
-        samples.push((i, near.len() as u32));
+        samples.push((i, near));
     }
     let n = samples.len();
     if n < 3 {
@@ -4131,12 +4440,12 @@ fn support_end_clip(
 fn candidate_support(
     leaves: &mut LeafMemos,
     portions: &[Portion],
-    cell_set: &HashSet<Cell>,
+    cell_set: &CellSet,
     coverage: &CoverageGrid,
     sport_tracks: &[(&str, &[GpsPoint])],
     pass_min_m: f64,
     epochs: &[Option<i64>],
-) -> HashMap<Cell, u32> {
+) -> CellMap<u32> {
     let contributors: HashSet<usize> = portions.iter().map(|p| p.0).collect();
     let mut set_sorted: Vec<Cell> = cell_set.iter().copied().collect();
     set_sorted.sort_unstable();
@@ -4152,7 +4461,7 @@ fn candidate_support(
         x0 = x0.min(c.1);
         x1 = x1.max(c.1);
     }
-    let mut cell_tracks_local: HashMap<Cell, Vec<Option<i64>>> = HashMap::new();
+    let mut cell_tracks_local: CellMap<Vec<Option<i64>>> = Default::default();
     // Contributors in id order so each cell's list, and therefore its day
     // count's tie behaviour, never depends on hash order.
     let mut contributors: Vec<usize> = contributors.into_iter().collect();
@@ -4171,7 +4480,7 @@ fn candidate_support(
             Some(hit) => hit.clone(),
             None => {
                 let pts = sport_tracks[t].1;
-                let mut touched: HashSet<Cell> = HashSet::new();
+                let mut touched: CellSet = Default::default();
                 for &(rs, re) in &coverage.keep[t] {
                     let seg = &pts[rs..=re];
                     let mut run_cells: Vec<Cell> = Vec::new();
@@ -4417,7 +4726,7 @@ fn qualify_candidate(
     let pass_min_m = (2.0 * cell_size).min(0.5 * median_len);
     let mut node = node;
     loop {
-        let cell_set: HashSet<Cell> = node
+        let cell_set: CellSet = node
             .cells
             .iter()
             .flat_map(|c| {
@@ -4442,7 +4751,7 @@ fn qualify_candidate(
         if kept.len() == node.cells.len() {
             break;
         }
-        let kept_set: HashSet<Cell> = kept.iter().copied().collect();
+        let kept_set: CellSet = kept.iter().copied().collect();
         let dropped: Vec<Cell> = node
             .cells
             .iter()
@@ -4495,7 +4804,7 @@ fn qualify_candidate(
 /// distinct population's parallel path, the other bank of a river a
 /// lane's width away in plan, does not, and a line its users never
 /// run cannot represent their corridor.
-fn shares_traffic(cand: &HashSet<u32>, acc: &HashSet<u32>, bar: f64) -> bool {
+fn shares_traffic(cand: &TrackSet, acc: &TrackSet, bar: f64) -> bool {
     if cand.is_empty() {
         return true;
     }
@@ -4511,41 +4820,61 @@ fn shares_traffic(cand: &HashSet<u32>, acc: &HashSet<u32>, bar: f64) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn probe_mask(
     probe: &[GpsPoint],
-    accepted: &HashMap<Cell, Vec<(GpsPoint, u32)>>,
-    acc_tracks: &[HashSet<u32>],
-    cand: &HashSet<u32>,
+    accepted: &CellMap<Vec<(GpsPoint, u32)>>,
+    acc_tracks: &[TrackSet],
+    cand: &TrackSet,
     lapped_at: &dyn Fn(&GpsPoint) -> bool,
     same_traffic: f64,
     grid: &CellGrid,
     cell_size: f64,
 ) -> Vec<bool> {
-    probe
-        .iter()
-        .map(|p| {
-            let p_lapped = lapped_at(p);
-            let c = grid.cell_of(p.latitude, p.longitude);
-            (-1..=1i32).any(|dy| {
-                (-1..=1i32).any(|dx| {
-                    accepted.get(&(c.0 + dy, c.1 + dx)).is_some_and(|v| {
-                        v.iter().any(|(q, ai)| {
-                            if crate::geo_utils::haversine_distance(p, q) >= cell_size {
-                                return false;
-                            }
-                            if p_lapped {
-                                // Revolutions dedup geometrically: two
-                                // populations cannot lap two distinct
-                                // rings in one footprint, so an era
-                                // split must not draw the ring twice.
-                                lapped_at(q)
-                            } else {
-                                shares_traffic(cand, &acc_tracks[*ai as usize], same_traffic)
-                            }
-                        })
-                    })
-                })
-            })
-        })
-        .collect()
+    // The traffic test depends only on the accepted section, so one
+    // answer per section serves every probe point: 0 unknown, 1 no, 2 yes.
+    let mut share = vec![0u8; acc_tracks.len()];
+    let mut shares = |ai: usize| {
+        if share[ai] == 0 {
+            share[ai] = 1 + shares_traffic(cand, &acc_tracks[ai], same_traffic) as u8;
+        }
+        share[ai] == 2
+    };
+    let mut mask = Vec::with_capacity(probe.len());
+    for p in probe {
+        let c = grid.cell_of(p.latitude, p.longitude);
+        let mut p_lapped = None;
+        let mut hit = false;
+        'cells: for dy in -1..=1i32 {
+            for dx in -1..=1i32 {
+                let Some(v) = accepted.get(&(c.0 + dy, c.1 + dx)) else {
+                    continue;
+                };
+                let lapped = *p_lapped.get_or_insert_with(|| lapped_at(p));
+                for (q, ai) in v {
+                    // Negated `>=` so a NaN distance counts as near,
+                    // as it always has here.
+                    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                    let near = || !(crate::geo_utils::haversine_distance(p, q) >= cell_size);
+                    let found = if lapped {
+                        // Revolutions dedup geometrically: two
+                        // populations cannot lap two distinct
+                        // rings in one footprint, so an era
+                        // split must not draw the ring twice.
+                        near() && lapped_at(q)
+                    } else {
+                        // The cached traffic answer goes first: it
+                        // skips the distance for a section whose
+                        // users differ, and both tests are pure.
+                        shares(*ai as usize) && near()
+                    };
+                    if found {
+                        hit = true;
+                        break 'cells;
+                    }
+                }
+            }
+        }
+        mask.push(hit);
+    }
+    mask
 }
 
 impl AcceptedGround<'_> {
@@ -4555,7 +4884,7 @@ impl AcceptedGround<'_> {
     /// `probe_mask` applies to a probe point, so the render, the
     /// re-queue of a node's leftover cells and the orphan pool all
     /// answer "is this ground represented" alike.
-    fn represents(&self, centre: &GpsPoint, traffic: &HashSet<u32>) -> bool {
+    fn represents(&self, centre: &GpsPoint, traffic: &TrackSet) -> bool {
         let c = self.grid.cell_of(centre.latitude, centre.longitude);
         (-1..=1i32).any(|dy| {
             (-1..=1i32).any(|dx| {
@@ -4579,7 +4908,7 @@ impl AcceptedGround<'_> {
         &self,
         cell: Cell,
         cell_grid: &CellGrid,
-        cell_tracks: &HashMap<Cell, HashSet<u32>>,
+        cell_tracks: &CellMap<TrackSet>,
     ) -> bool {
         let (latitude, longitude) = cell_grid.centre_of(cell);
         let centre = GpsPoint {
@@ -4587,7 +4916,7 @@ impl AcceptedGround<'_> {
             longitude,
             elevation: None,
         };
-        let no_traffic = HashSet::new();
+        let no_traffic = TrackSet::default();
         self.represents(&centre, cell_tracks.get(&cell).unwrap_or(&no_traffic))
     }
 }
@@ -4603,10 +4932,10 @@ fn leftover_cells(
     cells: &[Cell],
     polyline: &[GpsPoint],
     cell_grid: &CellGrid,
-    cell_tracks: &HashMap<Cell, HashSet<u32>>,
+    cell_tracks: &CellMap<TrackSet>,
     ground: &AcceptedGround,
 ) -> Vec<Cell> {
-    let mut beside_line: HashSet<Cell> = HashSet::new();
+    let mut beside_line: CellSet = Default::default();
     for p in polyline {
         let c = cell_grid.cell_of(p.latitude, p.longitude);
         for dy in -1..=1i32 {
@@ -4735,8 +5064,8 @@ fn under_creating_floor(
 /// points indexed by backoff cell, each with its line's index into
 /// `tracks`, and the traffic share and reach `probe_mask` applies.
 struct AcceptedGround<'a> {
-    points: &'a HashMap<Cell, Vec<(GpsPoint, u32)>>,
-    tracks: &'a [HashSet<u32>],
+    points: &'a CellMap<Vec<(GpsPoint, u32)>>,
+    tracks: &'a [TrackSet],
     grid: &'a CellGrid,
     same_traffic: f64,
     cell_size: f64,
@@ -4748,8 +5077,8 @@ struct AcceptedGround<'a> {
 struct EmittedNode<'a> {
     line_m: f64,
     portions: &'a [Portion],
-    cells: &'a HashSet<Cell>,
-    tracks: &'a HashSet<u32>,
+    cells: &'a CellSet,
+    tracks: &'a TrackSet,
     opportunity: usize,
 }
 
@@ -5309,7 +5638,7 @@ fn render_key(portions: &[Portion], track_nums: &[u32], ref_lat: f64, cell_size:
 }
 
 /// The consensus leaf of one candidate: synthesise the anchor-paired
-/// cluster and run [`process_cluster`](super::process_cluster), id left blank exactly as the memo
+/// cluster and run [`process_cluster_with`], id left blank exactly as the memo
 /// stores it. Pure in the portion set, so many candidates can compute
 /// concurrently. The medoid reads its pair scores from `medoid` and leaves
 /// the ones it computed in `fresh`.
@@ -5361,6 +5690,9 @@ fn consensus_leaf(
         None,
         Some(medoid),
         fresh,
+        // The redraw rebuilds the population over the drawn line and
+        // overwrites both fields, so counting passes here is dead work.
+        false,
     )
     .map(|mut sec| {
         sec.id = String::new();
@@ -5455,6 +5787,7 @@ fn render_leaf(
         };
         let samples = run_samples(seg, ref_lat);
         let mut tests = 0usize;
+        let mut stamp = TrackStamp::default();
         let known = parent
             .and_then(|par| par.get(&(track_nums[t], s, e)))
             .filter(|c| c.len() == samples.len());
@@ -5463,14 +5796,16 @@ fn render_leaf(
                 .iter()
                 .zip(base)
                 .map(|(&(_, i), &b)| {
-                    b + support_at(&seg[i], &fine, ref_lat, 25.0, 25.0, &mut tests)
+                    b + support_at(&seg[i], &fine, ref_lat, 25.0, 25.0, &mut stamp, &mut tests)
                 })
                 .collect(),
             None => {
                 let all = all();
                 samples
                     .iter()
-                    .map(|&(_, i)| support_at(&seg[i], all, ref_lat, 25.0, 25.0, &mut tests))
+                    .map(|&(_, i)| {
+                        support_at(&seg[i], all, ref_lat, 25.0, 25.0, &mut stamp, &mut tests)
+                    })
                     .collect()
             }
         };
@@ -5805,20 +6140,20 @@ fn detect_for_cluster_with_grid(
         };
     }
     let backoff_grid = CellGrid::new(cell_size, coverage.ref_lat);
-    let mut accepted_pts: HashMap<Cell, Vec<(GpsPoint, u32)>> = HashMap::new();
-    let mut acc_tracks: Vec<HashSet<u32>> = Vec::new();
+    let mut accepted_pts: CellMap<Vec<(GpsPoint, u32)>> = Default::default();
+    let mut acc_tracks: Vec<TrackSet> = Vec::new();
     let mut emitted_portions: Vec<Vec<Portion>> = Vec::new();
     let mut queue: std::collections::VecDeque<Queued> = candidates.into_iter().collect();
     // The cells each emitted section was selected on, beside `sections`:
     // what a cut's two sides are matched against once selection is done.
-    let mut emitted_cells: Vec<HashSet<Cell>> = Vec::new();
+    let mut emitted_cells: Vec<CellSet> = Vec::new();
     // The visit floor each emitted section was created under, indexed like
     // `sections`.
     let mut creating_floors: Vec<usize> = Vec::new();
     // The opportunity each emitted section's node was judged on, indexed
     // like `sections`.
     let mut emitted_opportunity: Vec<usize> = Vec::new();
-    let mut pooled_ever: HashSet<Cell> = HashSet::new();
+    let mut pooled_ever: CellSet = Default::default();
     loop {
         lap!(4);
         let Some((mark, node, portions, score, shaped)) = queue.pop_front() else {
@@ -6026,7 +6361,7 @@ fn detect_for_cluster_with_grid(
                 // co-travellers one braid row over must not fall out of
                 // the reduced core (that collapses their portions and
                 // kills support for ground that was never represented).
-                let kept_cells: HashSet<Cell> = probe[rs..re]
+                let kept_cells: CellSet = probe[rs..re]
                     .iter()
                     .flat_map(|p| {
                         let c = coverage.grid.cell_of(p.latitude, p.longitude);
@@ -6493,6 +6828,18 @@ fn detect_for_cluster_with_grid(
                 let mut n = 0usize;
                 let mut acc = 0.0;
                 let mut last = -STEP_M;
+                // A squared distance past this bound has a true distance
+                // above best by far more than hypot's error, so hypot could
+                // never win the strict compare and is skipped. Once best
+                // squared nears the subnormal range the margin rounds away,
+                // so there every candidate runs hypot as before.
+                let prefilter_bound = |b: f64| {
+                    if b < 1e-100 {
+                        f64::INFINITY
+                    } else {
+                        b * b * (1.0 + 1e-9)
+                    }
+                };
                 for (k, p) in pts.iter().enumerate() {
                     if k > 0 {
                         acc += crate::geo_utils::haversine_distance(&pts[k - 1], p);
@@ -6506,6 +6853,7 @@ fn detect_for_cluster_with_grid(
                         (p.longitude * m_lng / 25.0).floor() as i32,
                     );
                     let mut best = FAR_M;
+                    let mut best2_hi = prefilter_bound(best);
                     for dy in -1..=1i32 {
                         for dx in -1..=1i32 {
                             if let Some(v) = fine.get(&(c.0 + dy, c.1 + dx)) {
@@ -6513,12 +6861,15 @@ fn detect_for_cluster_with_grid(
                                     if tt as usize == t {
                                         continue;
                                     }
-                                    let d = f64::hypot(
-                                        (p.latitude - la) * m_lat,
-                                        (p.longitude - ln) * m_lng,
-                                    );
+                                    let ex = (p.latitude - la) * m_lat;
+                                    let ey = (p.longitude - ln) * m_lng;
+                                    if ex * ex + ey * ey > best2_hi {
+                                        continue;
+                                    }
+                                    let d = f64::hypot(ex, ey);
                                     if d < best {
                                         best = d;
+                                        best2_hi = prefilter_bound(best);
                                     }
                                 }
                             }
@@ -6533,15 +6884,16 @@ fn detect_for_cluster_with_grid(
                     tot / n as f64
                 }
             };
+            let clip_key = |t: usize, ls: usize, le: usize| ClipKey {
+                render: rkey_digest,
+                track: track_nums[t],
+                start: ls,
+                end: le,
+                min_tracks: u32::MAX,
+            };
             macro_rules! agreement {
                 ($t:expr, $ls:expr, $le:expr) => {{
-                    let key = ClipKey {
-                        render: rkey_digest,
-                        track: track_nums[$t],
-                        start: $ls,
-                        end: $le,
-                        min_tracks: u32::MAX,
-                    };
+                    let key = clip_key($t, $ls, $le);
                     match leaves.agreements.get(&key) {
                         Some(&v) => v,
                         None => {
@@ -6578,6 +6930,7 @@ fn detect_for_cluster_with_grid(
                         // revolution agrees best.
                         let mut pick = (t_idx, rs, re, ls, le, agreement!(t_idx, ls, le));
                         if pick.5 > 25.0 {
+                            let mut legal_loops = Vec::new();
                             for (j, &(tj, sj, ej, _)) in portions.iter().enumerate() {
                                 if j == i || !legal(j) {
                                     continue;
@@ -6599,6 +6952,46 @@ fn detect_for_cluster_with_grid(
                                 {
                                     continue;
                                 }
+                                legal_loops.push((tj, sj, ej, ls2, le2));
+                            }
+                            // Each agreement is independent of the pick, so the
+                            // memo misses score in parallel and the pick still
+                            // runs in portion order.
+                            let misses: Vec<(usize, usize, usize)> = legal_loops
+                                .iter()
+                                .map(|&(tj, _, _, ls2, le2)| (tj, ls2, le2))
+                                .filter(|&(tj, ls2, le2)| {
+                                    !leaves.agreements.contains_key(&clip_key(tj, ls2, le2))
+                                })
+                                .collect();
+                            if !misses.is_empty() {
+                                let fine = fine_lazy.get_or_insert_with(|| {
+                                    portion_point_index(
+                                        &portions,
+                                        sport_tracks,
+                                        coverage.ref_lat,
+                                        25.0,
+                                    )
+                                });
+                                let fine = &*fine;
+                                #[cfg(feature = "parallel")]
+                                let scores: Vec<f64> = {
+                                    use rayon::prelude::*;
+                                    misses
+                                        .par_iter()
+                                        .map(|&(tj, ls2, le2)| loop_agreement(fine, tj, ls2, le2))
+                                        .collect()
+                                };
+                                #[cfg(not(feature = "parallel"))]
+                                let scores: Vec<f64> = misses
+                                    .iter()
+                                    .map(|&(tj, ls2, le2)| loop_agreement(fine, tj, ls2, le2))
+                                    .collect();
+                                for (&(tj, ls2, le2), v) in misses.iter().zip(scores) {
+                                    leaves.agreements.insert(clip_key(tj, ls2, le2), v);
+                                }
+                            }
+                            for (tj, sj, ej, ls2, le2) in legal_loops {
                                 let sc = agreement!(tj, ls2, le2);
                                 if sc + 1e-9 < pick.5 {
                                     pick = (tj, sj, ej, ls2, le2, sc);
@@ -7135,26 +7528,28 @@ fn detect_for_cluster_with_grid(
                         orphaned.extend(rem_cells);
                         continue;
                     };
+                    // Each cell's distance is computed once, not on every
+                    // comparison it takes part in.
                     let (seam_lat, seam_lng) = rem_node
                         .cells
                         .iter()
-                        .map(|&c| coverage.grid.centre_of(c))
-                        .min_by(|a, b| {
-                            let d = |&(la, ln): &(f64, f64)| {
-                                let p = GpsPoint {
-                                    latitude: la,
-                                    longitude: ln,
-                                    elevation: None,
-                                };
-                                section
-                                    .polyline
-                                    .iter()
-                                    .step_by(5)
-                                    .map(|q| crate::geo_utils::haversine_distance(&p, q))
-                                    .fold(f64::INFINITY, f64::min)
+                        .map(|&c| {
+                            let (la, ln) = coverage.grid.centre_of(c);
+                            let p = GpsPoint {
+                                latitude: la,
+                                longitude: ln,
+                                elevation: None,
                             };
-                            d(a).partial_cmp(&d(b)).unwrap_or(std::cmp::Ordering::Equal)
+                            let d = section
+                                .polyline
+                                .iter()
+                                .step_by(5)
+                                .map(|q| crate::geo_utils::haversine_distance(&p, q))
+                                .fold(f64::INFINITY, f64::min);
+                            (d, (la, ln))
                         })
+                        .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                        .map(|(_, centre)| centre)
                         .unwrap_or((section.polyline[0].latitude, section.polyline[0].longitude));
                     // The seam's far side is the remainder's section, if it
                     // is emitted: the record rides with it to be named then.
@@ -7400,7 +7795,7 @@ fn on_lift_ground((start, end): (u32, u32), keep: &[(usize, usize)]) -> bool {
 /// with its join's cells, `emitted_cells` each section's selection cells.
 fn name_cut_sides(
     sections: &[FrequentSection],
-    emitted_cells: &[HashSet<Cell>],
+    emitted_cells: &[CellSet],
     cut_sides: &[(usize, Vec<Cell>)],
     records: &mut [BoundaryRecord],
 ) {
@@ -7455,7 +7850,7 @@ fn reconcile_seam_overruns(
     // line sees exactly the points the clipped line still has.
     // Projected point, its line and its index along that line.
     type SeamEntry = (f64, f64, usize, usize);
-    let mut grid: HashMap<(i32, i32), Vec<SeamEntry>> = HashMap::new();
+    let mut grid: CellMap<Vec<SeamEntry>> = Default::default();
     for (j, s) in sections.iter().enumerate() {
         for (k, p) in s.polyline.iter().enumerate() {
             grid.entry(key(p))
@@ -7997,11 +8392,29 @@ pub(crate) fn reorient_portion_flags(
         if section.polyline.len() < 3 || section.activity_portions.is_empty() {
             continue;
         }
-        let mut prepared: Option<Option<super::portions::PreparedLine>> = None;
-        let mut tree = None;
         let key = PassKey::of(&section.polyline, config);
-        let mut counted = 0usize;
         let per_track = memo.line(key);
+        let mut pending: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for portion in &section.activity_portions {
+            let id = portion.activity_id.as_str();
+            let Some(&(track, _)) = tracks.get(id) else {
+                continue;
+            };
+            let start = portion.start_index as usize;
+            if (portion.end_index as usize).min(track.len()) < start + 3 {
+                continue;
+            }
+            if !per_track.contains_key(id) && seen.insert(id) {
+                pending.push(id);
+            }
+        }
+        let fresh = pass_misses(&section.polyline, &pending, tracks, config);
+        for (id, passes) in pending.iter().zip(fresh) {
+            per_track.insert((*id).to_string(), passes);
+        }
+        let counted = pending.len();
+        let mut tree = None;
         for portion in &mut section.activity_portions {
             let Some((track, _)) = tracks.get(portion.activity_id.as_str()) else {
                 continue;
@@ -8011,18 +8424,7 @@ pub(crate) fn reorient_portion_flags(
             if end < start + 3 {
                 continue;
             }
-            let fresh = per_track
-                .entry(portion.activity_id.clone())
-                .or_insert_with(|| {
-                    counted += 1;
-                    prepared
-                        .get_or_insert_with(|| {
-                            super::portions::PreparedLine::new(&section.polyline, config)
-                        })
-                        .as_ref()
-                        .map(|line| line.portions(&portion.activity_id, track))
-                        .unwrap_or_default()
-                });
+            let fresh = &per_track[portion.activity_id.as_str()];
             let overlap = |p: &crate::SectionPortion| {
                 (end.min(p.end_index as usize)).saturating_sub(start.max(p.start_index as usize))
             };
@@ -8037,6 +8439,30 @@ pub(crate) fn reorient_portion_flags(
         }
         memo.count(counted);
     }
+}
+
+/// The passes each of `ids` makes over `line`, in the order of `ids`. Each
+/// track is counted whole inside one task, so the result does not depend on
+/// how the work is split.
+fn pass_misses(
+    line: &[GpsPoint],
+    ids: &[&str],
+    tracks: &HashMap<&str, (&[GpsPoint], &[f64])>,
+    config: &SectionConfig,
+) -> Vec<Vec<SectionPortion>> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let Some(prepared) = super::portions::PreparedLine::new(line, config) else {
+        return vec![Vec::new(); ids.len()];
+    };
+    let count = |id: &&str| prepared.portions(id, tracks[*id].0);
+    #[cfg(feature = "parallel")]
+    if ids.len() > 1 {
+        use rayon::prelude::*;
+        return ids.par_iter().map(count).collect();
+    }
+    ids.iter().map(count).collect()
 }
 
 /// What the resolve step keeps between folds: the coverage verdicts the
@@ -8629,7 +9055,7 @@ struct LeafMemos {
     /// tenth of a warm add's budget stays in memory for the process only.
     #[serde(skip)]
     track_portions: HashMap<TrackPortionKey, Vec<(usize, usize, f64)>>,
-    /// [`process_cluster`](super::process_cluster) results keyed by the candidate's portion set,
+    /// [`process_cluster_with`] results keyed by the candidate's portion set,
     /// including refusals. The id is rewritten on every hit exactly as a
     /// miss would mint it, so numbering never depends on the cache.
     consensus: HashMap<ConsensusKey, Option<FrequentSection>>,
@@ -8806,7 +9232,7 @@ const MEMO_UNIFY_CAP: usize = 200_000;
 /// Member ids held across every rescue verdict's `cleared` list, 4 bytes each.
 const MEMO_RESCUE_IDS_CAP: usize = 4_000_000;
 
-/// Complete input fingerprint of one [`process_cluster`](super::process_cluster) call: the portion
+/// Complete input fingerprint of one [`process_cluster_with`] call: the portion
 /// set (activity id + range), the sport label baked into the id and the
 /// section, and the config fields the consensus path reads.
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -10132,23 +10558,30 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn node_cell_sets_iterate_in_a_fixed_order() {
+        let node = Supernode {
+            cells: (0..30).flat_map(|y| (0..30).map(move |x| (y, x))).collect(),
+            tracks: Default::default(),
+        };
+        let order = |n: &Supernode| node_cell_sets(n).1.into_iter().collect::<Vec<_>>();
+        assert_eq!(order(&node), order(&node));
+    }
+
     /// Folds one track over its whole length on the default grids at
     /// `ref_lat`, returning the coarse and pass maps it filled.
     #[allow(clippy::type_complexity)]
-    fn fold_one(
-        pts: &[GpsPoint],
-        ref_lat: f64,
-    ) -> (HashMap<Cell, HashSet<u32>>, HashMap<Cell, HashMap<u32, u8>>) {
+    fn fold_one(pts: &[GpsPoint], ref_lat: f64) -> (CellMap<TrackSet>, CellMap<FastMap<u32, u8>>) {
         let tun = Tunables::DEFAULT;
         let grid = CellGrid::new(100.0, ref_lat);
         let fine = CellGrid::new(100.0 / tun.pass_subgrid, ref_lat);
-        let mut cell_tracks = HashMap::new();
-        let mut cell_passes = HashMap::new();
+        let mut cell_tracks = Default::default();
+        let mut cell_passes = Default::default();
         fold_track_into_grid(
             &grid,
             &fine,
             &mut cell_tracks,
-            &mut HashMap::new(),
+            &mut Default::default(),
             &mut cell_passes,
             0,
             pts,
@@ -11632,8 +12065,8 @@ mod tests {
             .collect()
     }
 
-    fn accept(line: &[GpsPoint], grid: &CellGrid) -> HashMap<Cell, Vec<(GpsPoint, u32)>> {
-        let mut map: HashMap<Cell, Vec<(GpsPoint, u32)>> = HashMap::new();
+    fn accept(line: &[GpsPoint], grid: &CellGrid) -> CellMap<Vec<(GpsPoint, u32)>> {
+        let mut map: CellMap<Vec<(GpsPoint, u32)>> = Default::default();
         for p in line {
             map.entry(grid.cell_of(p.latitude, p.longitude))
                 .or_default()
@@ -11646,8 +12079,8 @@ mod tests {
     fn probe_beside_accepted_line_is_represented() {
         let grid = CellGrid::new(100.0, 46.0);
         let accepted = accept(&row(0.0, 100), &grid);
-        let shared: Vec<HashSet<u32>> = vec![[1u32, 2, 3].into_iter().collect()];
-        let cand: HashSet<u32> = [1u32, 2, 3].into_iter().collect();
+        let shared: Vec<TrackSet> = vec![[1u32, 2, 3].into_iter().collect()];
+        let cand: TrackSet = [1u32, 2, 3].into_iter().collect();
         let mask = probe_mask(
             &row(30.0, 100),
             &accepted,
@@ -11676,11 +12109,11 @@ mod tests {
     fn cell_ground_is_represented_only_within_a_cell_size_of_shared_traffic() {
         let grid = CellGrid::new(100.0, 46.0);
         let accepted = accept(&row(0.0, 100), &grid);
-        let shared: Vec<HashSet<u32>> = vec![[1u32, 2, 3].into_iter().collect()];
-        let foreign: Vec<HashSet<u32>> = vec![[7u32, 8, 9].into_iter().collect()];
-        let riders: HashSet<u32> = [1u32, 2, 3].into_iter().collect();
+        let shared: Vec<TrackSet> = vec![[1u32, 2, 3].into_iter().collect()];
+        let foreign: Vec<TrackSet> = vec![[7u32, 8, 9].into_iter().collect()];
+        let riders: TrackSet = [1u32, 2, 3].into_iter().collect();
         let at = |east_m: f64| GpsPoint::new(46.0 + 9.0e-5 * 50.0, 7.0 + east_m / 77_000.0);
-        let represents = |east_m: f64, traffic: &HashSet<u32>, tracks: &[HashSet<u32>]| {
+        let represents = |east_m: f64, traffic: &TrackSet, tracks: &[TrackSet]| {
             AcceptedGround {
                 points: &accepted,
                 tracks,
@@ -11710,7 +12143,7 @@ mod tests {
             "a line sharing none of the cell's traffic does not draw it"
         );
         assert!(
-            represents(60.0, &HashSet::new(), &foreign),
+            represents(60.0, &TrackSet::default(), &foreign),
             "a cell with no recorded traffic is drawn by any line within reach"
         );
     }
@@ -11732,13 +12165,12 @@ mod tests {
             .into_iter()
             .collect();
         cells.sort_unstable();
-        let riders: HashSet<u32> = [1u32, 2, 3].into_iter().collect();
-        let foreign: HashSet<u32> = [7u32, 8, 9].into_iter().collect();
-        let cell_tracks: HashMap<Cell, HashSet<u32>> =
-            cells.iter().map(|c| (*c, riders.clone())).collect();
+        let riders: TrackSet = [1u32, 2, 3].into_iter().collect();
+        let foreign: TrackSet = [7u32, 8, 9].into_iter().collect();
+        let cell_tracks: CellMap<TrackSet> = cells.iter().map(|c| (*c, riders.clone())).collect();
         let drawn = &strip[..=20];
         let index = |lines: &[&[GpsPoint]]| {
-            let mut accepted: HashMap<Cell, Vec<(GpsPoint, u32)>> = HashMap::new();
+            let mut accepted: CellMap<Vec<(GpsPoint, u32)>> = Default::default();
             for (ai, line) in lines.iter().enumerate() {
                 for p in line.iter().step_by(3) {
                     accepted
@@ -11749,7 +12181,7 @@ mod tests {
             }
             accepted
         };
-        let leftover = |accepted: &HashMap<Cell, Vec<(GpsPoint, u32)>>, tracks: &[HashSet<u32>]| {
+        let leftover = |accepted: &CellMap<Vec<(GpsPoint, u32)>>, tracks: &[TrackSet]| {
             leftover_cells(
                 &cells,
                 drawn,
@@ -11833,8 +12265,8 @@ mod tests {
         // tracks) was suffocated by the north bank's accepted line.
         let grid = CellGrid::new(100.0, 46.0);
         let accepted = accept(&row(0.0, 100), &grid);
-        let foreign: Vec<HashSet<u32>> = vec![[7u32, 8, 9].into_iter().collect()];
-        let cand: HashSet<u32> = [1u32, 2, 3, 4].into_iter().collect();
+        let foreign: Vec<TrackSet> = vec![[7u32, 8, 9].into_iter().collect()];
+        let cand: TrackSet = [1u32, 2, 3, 4].into_iter().collect();
         let mask = probe_mask(
             &row(60.0, 100),
             &accepted,
@@ -11849,7 +12281,7 @@ mod tests {
             mask.iter().all(|&m| !m),
             "a line whose users never run this corridor cannot represent it"
         );
-        let sharing: Vec<HashSet<u32>> = vec![[1u32, 2, 7].into_iter().collect()];
+        let sharing: Vec<TrackSet> = vec![[1u32, 2, 7].into_iter().collect()];
         let mask = probe_mask(
             &row(60.0, 100),
             &accepted,
@@ -11958,7 +12390,7 @@ mod tests {
             &Tunables::DEFAULT,
             &mut LeafMemos::default(),
         );
-        let cell_set: HashSet<Cell> = with_tail
+        let cell_set: CellSet = with_tail
             .iter()
             .chain(braid.iter())
             .flat_map(|p| {
@@ -13677,8 +14109,8 @@ mod undrawn_pass_tests {
         }
 
         /// The drawn line's points as the fold stores them, every third one.
-        fn accepted(grid: &CellGrid, drawn: &[GpsPoint]) -> HashMap<Cell, Vec<(GpsPoint, u32)>> {
-            let mut by_cell: HashMap<Cell, Vec<(GpsPoint, u32)>> = HashMap::new();
+        fn accepted(grid: &CellGrid, drawn: &[GpsPoint]) -> CellMap<Vec<(GpsPoint, u32)>> {
+            let mut by_cell: CellMap<Vec<(GpsPoint, u32)>> = Default::default();
             for p in drawn.iter().step_by(3) {
                 by_cell
                     .entry(grid.cell_of(p.latitude, p.longitude))
@@ -13695,12 +14127,12 @@ mod undrawn_pass_tests {
             covered_steps: u16,
         ) -> Option<UndrawnPass> {
             let grid = CellGrid::new(CELL_M, 46.0);
-            let cells: HashSet<Cell> = self.tracks[0]
+            let cells: CellSet = self.tracks[0]
                 .iter()
                 .map(|p| grid.cell_of(p.latitude, p.longitude))
                 .collect();
             let accepted_points = Self::accepted(&grid, &east_line(covered_steps));
-            let accepted_tracks = vec![(0..6u32).collect::<HashSet<u32>>()];
+            let accepted_tracks = vec![(0..6u32).collect::<TrackSet>()];
             let accepted = AcceptedGround {
                 points: &accepted_points,
                 tracks: &accepted_tracks,

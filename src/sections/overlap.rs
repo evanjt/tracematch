@@ -1,7 +1,7 @@
 //! Wire format for section detection.
 //!
 //! Defines the `FullTrackOverlap` and `OverlapCluster` types that flow
-//! between the unified cut and the consensus layer (`process_cluster` to
+//! between the unified cut and the consensus layer (`process_cluster_with` to
 //! `select_medoid` and `compute_consensus_polyline`).
 
 use std::collections::HashSet;

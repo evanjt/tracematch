@@ -63,11 +63,6 @@ pub const CARRY_COVERAGE: f64 = 0.6;
 /// with detection so "the engine prefers a different cut" has one definition.
 pub const RECUT_AGREEMENT: f64 = 0.85;
 
-/// A held section's ground is decisively gone when this fraction of it is
-/// uncovered by every batch section. Below it the ground is still substantially
-/// present, so a dissolve is not counted toward the debounce.
-pub const DISSOLVE_PRESSURE_HI: f64 = 0.7;
-
 /// Default sustained-count before a dissolve or re-cut applies. `k >= 2` is the
 /// minimum that stops a single add flipping anything; `k = 3` also damps a
 /// two-step flicker while a genuinely gone section still dissolves within a
@@ -303,18 +298,6 @@ fn ground_bbox_padded(pts: &[GpsPoint]) -> (f64, f64, f64, f64) {
 /// their coverage is 0 both ways.
 fn padded_boxes_meet(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
     !(a.0 > b.1 || b.0 > a.1 || a.2 > b.3 || b.2 > a.3)
-}
-
-/// How decisively a held ground has left the batch: `1 - max coverage of the
-/// held ground by any batch section`. 1.0 when no batch section covers it at
-/// all, 0.0 when one covers it entirely. The dissolve debounce only counts a
-/// step where this is `>= dissolve_pressure_hi`.
-pub fn dissolve_pressure(held: &[GpsPoint], next: &[CandidateSection]) -> f64 {
-    let best = next
-        .iter()
-        .map(|c| coverage(held, &c.polyline, GROUND_TOL_M))
-        .fold(0.0_f64, f64::max);
-    1.0 - best
 }
 
 /// South-west corner `(min lat, min lng)` of a ground, the final deterministic
@@ -924,8 +907,6 @@ pub struct HysteresisParams {
     /// Consecutive decisive plans before a dissolve or re-cut applies. An armed
     /// step ([`HysteresisState::arm_decisive`]) runs at 1 instead.
     pub k: u8,
-    /// A dissolve counts toward the debounce only at or above this pressure.
-    pub dissolve_pressure_hi: f64,
     /// Extents overlapping by at least this adopt geometry immediately; below it
     /// a carried section is a material re-cut and debounces.
     pub recut_agreement: f64,
@@ -955,7 +936,6 @@ impl Default for HysteresisParams {
     fn default() -> Self {
         Self {
             k: DEFAULT_K,
-            dissolve_pressure_hi: DISSOLVE_PRESSURE_HI,
             recut_agreement: RECUT_AGREEMENT,
             merge_mutual_floor: 0.0,
             merge_size_ratio: 0.3,
@@ -1743,16 +1723,10 @@ impl HysteresisState {
     /// plan gave (the fire-time reason: what was true when the change became
     /// visible, not when the streak began).
     ///
-    /// Both a merge-away and a plain dissolve debounce identically here. The old
-    /// gate held a dissolve until [`dissolve_pressure`] cleared a threshold, but
-    /// pressure stays ~0 for a section the batch replaced whose ground a
-    /// neighbour still covers, so such sections never retired and the visible
-    /// catalogue inflated (held > raw, overlapping duplicates). Trusting
-    /// plan_identity's retirement persistence drains them. The pressure metric
-    /// stays for ground that genuinely vanished, which the plan also retires and
-    /// so retires on the same count. A non-debounced pressure fast-path is
-    /// deliberately NOT used: it would let a single detect flip a visible
-    /// section, breaking single-add stability.
+    /// Both a merge-away and a plain dissolve debounce identically here, on
+    /// plan_identity's retirement persistence alone. A fast-path that skips the
+    /// debounce is deliberately NOT used: it would let a single detect flip a
+    /// visible section, breaking single-add stability.
     fn apply_retire(
         &self,
         id: &str,
@@ -2783,6 +2757,15 @@ mod tests {
 
         assert_eq!(state.admit(&cand(line(46.0, 9.0, 100), 3)), None);
         assert_eq!(serde_json::to_value(&state).unwrap(), before);
+    }
+
+    #[test]
+    fn params_from_an_older_blob_with_a_removed_field_decode() {
+        let mut blob = serde_json::to_value(HysteresisParams::default()).unwrap();
+        blob["dissolve_pressure_hi"] = 0.7.into();
+        let params: HysteresisParams = serde_json::from_value(blob).unwrap();
+        assert_eq!(params.k, DEFAULT_K);
+        assert_eq!(params.recut_agreement, RECUT_AGREEMENT);
     }
 
     #[test]

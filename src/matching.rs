@@ -186,22 +186,29 @@ pub(crate) fn build_segment_index(points: &[GpsPoint]) -> SegmentIndex {
 }
 
 /// R-tree accelerated AMD: O(n log m) instead of O(n×m), measured to the
-/// nearest point on the other route's line.
-pub(crate) fn average_min_distance_rtree(route: &[GpsPoint], index: &SegmentIndex) -> f64 {
+/// nearest point on the other route's line. It gives up once the average must
+/// exceed `cap`. Distances are never negative, so the running sum only grows: past
+/// `cap * route.len()` the final average is past `cap`, and `None` is returned.
+/// Otherwise the value is the full average, summed in route order.
+pub(crate) fn average_min_distance_capped(
+    route: &[GpsPoint],
+    index: &SegmentIndex,
+    cap: f64,
+) -> Option<f64> {
     if route.is_empty() || index.tree.size() == 0 {
-        return f64::INFINITY;
+        return Some(f64::INFINITY);
     }
-
-    let total_min_dist: f64 = route
-        .iter()
-        .map(|p| {
-            let query = index.project(p);
-            let nearest = index.tree.nearest_neighbor(&query).unwrap();
-            nearest.closest_distance_2(&query).sqrt()
-        })
-        .sum();
-
-    total_min_dist / route.len() as f64
+    let limit = cap * route.len() as f64;
+    let mut total = 0.0;
+    for p in route {
+        let query = index.project(p);
+        let nearest = index.tree.nearest_neighbor(&query).unwrap();
+        total += nearest.closest_distance_2(&query).sqrt();
+        if total > limit {
+            return None;
+        }
+    }
+    Some(total / route.len() as f64)
 }
 
 /// Precomputed resample + R-tree for a route, reused across N pairwise
@@ -223,6 +230,18 @@ pub fn prepare_route(sig: &RouteSignature, config: &MatchConfig) -> PreparedRout
     PreparedRoute { resampled, tree }
 }
 
+/// Calls made to [`compare_prepared_routes`] since the process started, which
+/// a gate reads in place of a clock.
+#[cfg(feature = "counters")]
+static COMPARE_PREPARED_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Current value of the [`compare_prepared_routes`] call counter.
+#[cfg(feature = "counters")]
+#[doc(hidden)]
+pub fn compare_prepared_calls() -> u64 {
+    COMPARE_PREPARED_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Compare two routes using precomputed `PreparedRoute` data.
 ///
 /// Same semantics as [`compare_routes`] but avoids rebuilding the
@@ -235,6 +254,8 @@ pub fn compare_prepared_routes(
     prep2: &PreparedRoute,
     config: &MatchConfig,
 ) -> Option<MatchResult> {
+    #[cfg(feature = "counters")]
+    COMPARE_PREPARED_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let distance_ratio = if sig1.total_distance > sig2.total_distance {
         sig2.total_distance / sig1.total_distance
     } else {
@@ -244,8 +265,20 @@ pub fn compare_prepared_routes(
         return None;
     }
 
-    let amd_1_to_2 = average_min_distance_rtree(&prep1.resampled, &prep2.tree);
-    let amd_2_to_1 = average_min_distance_rtree(&prep2.resampled, &prep1.tree);
+    // The match percentage falls below the minimum once the mean of the two
+    // averages passes `amd_limit`; the margin keeps rounding from ever
+    // rejecting a pair the exact percentage check below would accept.
+    let amd_limit = config.perfect_threshold
+        + (1.0 - config.min_match_percentage / 100.0)
+            * (config.zero_threshold - config.perfect_threshold);
+    let pair_cap = if config.min_match_percentage > 0.0 {
+        2.0 * amd_limit * (1.0 + 1e-9) + 1e-9
+    } else {
+        f64::INFINITY
+    };
+    let amd_1_to_2 = average_min_distance_capped(&prep1.resampled, &prep2.tree, pair_cap)?;
+    let amd_2_to_1 =
+        average_min_distance_capped(&prep2.resampled, &prep1.tree, pair_cap - amd_1_to_2)?;
     let avg_amd = (amd_1_to_2 + amd_2_to_1) / 2.0;
 
     let match_percentage =
