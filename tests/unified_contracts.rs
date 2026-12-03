@@ -2737,3 +2737,37 @@ fn a_retraced_line_on_one_axis_is_three_passes() {
     assert_eq!(forced.len(), 3, "forced {forced:?}");
     assert_eq!(detected.len(), 3, "detector {detected:?}");
 }
+
+#[test]
+fn a_straight_stretch_survives_a_folded_neighbour_sharing_its_end() {
+    // Scenario: ten rides run a straight 210 m stretch whole, and three
+    // walks leave from its far end, 140 m out and 140 m back 20 m aside, so
+    // their legs are under the section floor and the fold orphans.
+    // Expected behaviour: the stretch the ten ride whole is not a hairpin
+    // and is not orphaned: a section is drawn over it, with the ten as
+    // members.
+    let ride = metre_samples(&[(0.0, 0.0), (210.0, 0.0)], 10.0);
+    let walk = metre_samples(
+        &[(70.0, 0.0), (210.0, 0.0), (210.0, 20.0), (70.0, 20.0)],
+        10.0,
+    );
+    let mut tracks: Tracks = (0..10)
+        .map(|k| (format!("ride{k}"), ride.clone()))
+        .collect();
+    tracks.extend((0..3).map(|k| (format!("walk{k}"), walk.clone())));
+    let sections = detect(&tracks);
+    dump(&sections);
+    let stretch = metre_samples(&[(20.0, 0.0), (190.0, 0.0)], 10.0);
+    let drawn: Vec<_> = sections
+        .iter()
+        .filter(|s| coverage(&stretch, std::slice::from_ref(s), 30.0) >= 0.9)
+        .collect();
+    assert!(
+        drawn.iter().any(|s| s.activity_ids.len() >= 10),
+        "no section over the stretch with its ten riders: {:?}",
+        sections
+            .iter()
+            .map(|s| (s.distance_meters.round(), s.activity_ids.len()))
+            .collect::<Vec<_>>()
+    );
+}

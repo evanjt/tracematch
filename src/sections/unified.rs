@@ -1799,9 +1799,12 @@ fn partition_supernodes(
     coverage: &CoverageGrid,
     same_traffic: f64,
 ) -> Vec<Supernode> {
-    partition_by(hot_cells, coverage, same_traffic, |a, b| {
-        same_traffic_sets(a, b, same_traffic)
-    })
+    partition_by(
+        hot_cells,
+        coverage,
+        |a, b| same_traffic_sets(a, b, same_traffic),
+        |coverage, a, b| pass_classes_agree(coverage, a, b, 1.0 - same_traffic),
+    )
 }
 
 /// Reassemble pooled orphan ground at through-traffic granularity:
@@ -1823,21 +1826,49 @@ fn partition_pooled(
     coverage: &CoverageGrid,
     same_traffic: f64,
 ) -> Vec<Supernode> {
-    partition_by(hot_cells, coverage, same_traffic, |a, b| {
-        if a.is_empty() || b.is_empty() {
-            return false;
-        }
-        let inter = a.intersection(b).count();
-        let thin = a.len().min(b.len());
-        inter as f64 / thin as f64 >= same_traffic
-    })
+    partition_by(
+        hot_cells,
+        coverage,
+        |a, b| {
+            if a.is_empty() || b.is_empty() {
+                return false;
+            }
+            let inter = a.intersection(b).count();
+            let thin = a.len().min(b.len());
+            inter as f64 / thin as f64 >= same_traffic
+        },
+        // A minority of the shared tracks turning back where the rest run
+        // straight on is a fold at the end of the ground the majority runs
+        // whole, not a change of use, so a pooled join tolerates it.
+        |coverage, a, b| {
+            let shared = coverage
+                .cell_passes
+                .get(&a)
+                .zip(coverage.cell_passes.get(&b));
+            pass_classes_agree(coverage, a, b, 1.0 - same_traffic)
+                || shared.is_some_and(|(pa, pb)| {
+                    let (mut same, mut changed) = (0usize, 0usize);
+                    #[allow(clippy::iter_over_hash_type)]
+                    for (t, ca) in pa {
+                        if let Some(cb) = pb.get(t) {
+                            if ca == cb {
+                                same += 1;
+                            } else {
+                                changed += 1;
+                            }
+                        }
+                    }
+                    same >= 2 * changed
+                })
+        },
+    )
 }
 
 fn partition_by(
     hot_cells: &[Cell],
     coverage: &CoverageGrid,
-    same_traffic: f64,
     join: impl Fn(&TrackSet, &TrackSet) -> bool,
+    classes_agree: impl Fn(&CoverageGrid, Cell, Cell) -> bool,
 ) -> Vec<Supernode> {
     let index_of: CellMap<usize> = hot_cells.iter().enumerate().map(|(i, c)| (*c, i)).collect();
     let mut uf: UnionFind<usize> = UnionFind::with_capacity(hot_cells.len());
@@ -1854,7 +1885,7 @@ fn partition_by(
                 if let Some(&j) = index_of.get(&n)
                     && j > i
                     && join(my_tracks, &coverage.cell_tracks[&n])
-                    && pass_classes_agree(coverage, *cell, n, 1.0 - same_traffic)
+                    && classes_agree(coverage, *cell, n)
                 {
                     uf.union(&i, &j);
                 }
