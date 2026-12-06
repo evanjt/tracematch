@@ -601,6 +601,7 @@
     drawn_population: { colour: '#b06a3d', label: 'Drawn population' },
     seam_clip:     { colour: '#3d9dbf', label: 'Seam clip' },
     drawn_empty:   { colour: '#c04a6b', label: 'Drawn empty' },
+    short_remainder: { colour: '#6b7f3d', label: 'Short remainder' },
   };
 
   function boundaryDetail(reason: BoundaryReason): string {
@@ -627,6 +628,8 @@
         return `clipped ${Math.round(reason.clipped_metres)} m, kept ${Math.round(reason.kept_metres)} m`;
       case 'drawn_empty':
         return `none of ${reason.contributors} contributors traverse the drawn line`;
+      case 'short_remainder':
+        return `${reason.cells} cells under the length floor, run by ${reason.riders}`;
     }
   }
 

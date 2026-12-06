@@ -1369,6 +1369,7 @@ fn cuts_at<'a>(
                 | BoundaryReason::NoSinglePass { .. }
                 | BoundaryReason::DrawnPopulation { .. }
                 | BoundaryReason::DrawnEmpty { .. }
+                | BoundaryReason::ShortRemainder { .. }
         );
         assert!(
             !dropped || r.section_ids.is_empty(),
@@ -1698,6 +1699,32 @@ fn junction_shredded_middle_pools_back_into_a_section() {
         coverage(&mid, &sections, 90.0) >= 0.8,
         "shredded middle must be salvaged (coverage {:.0}%)",
         coverage(&mid, &sections, 90.0) * 100.0
+    );
+}
+
+#[test]
+fn a_pooled_middle_beside_the_flanks_lines_is_drawn_end_to_end() {
+    // Scenario: the shredded corridor, whose 12 through riders run the
+    // middle 480 m to 980 m whole while the heavy bulks' lines stand on
+    // either flank and lie within a cell of its two ends.
+    // Expected behaviour: the middle's pooled ground is judged as a
+    // candidate whole and the backoff trims only what a flank already
+    // draws, so the through riders' line covers the stretch between
+    // the flanks' junction ends rather than stopping short of one.
+    let tracks = shapes::shredded_corridor();
+    let sections = detect(&tracks);
+    dump(&sections);
+    let middle = metre_samples(&[(540.0, 0.0), (920.0, 0.0)], 10.0);
+    let through: Vec<FrequentSection> = sections
+        .iter()
+        .filter(|s| s.visit_count == 12)
+        .cloned()
+        .collect();
+    let covered = coverage(&middle, &through, 30.0);
+    assert!(
+        covered >= 0.95,
+        "the through riders' line covers {:.0}% of the middle",
+        covered * 100.0
     );
 }
 

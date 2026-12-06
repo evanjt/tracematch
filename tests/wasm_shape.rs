@@ -226,6 +226,13 @@ fn boundary_reason_payloads_stay_snake_case() {
         reason_keys(BoundaryReason::DrawnEmpty { contributors: 1 }),
         vec!["contributors", "kind"]
     );
+    assert_eq!(
+        reason_keys(BoundaryReason::ShortRemainder {
+            cells: 1,
+            riders: 1
+        }),
+        vec!["cells", "kind", "riders"]
+    );
 }
 
 /// The variant tags themselves, which the site switches on.
@@ -293,6 +300,13 @@ fn boundary_reason_tags_match_the_sites_switch() {
     assert_eq!(
         tag(BoundaryReason::DrawnEmpty { contributors: 0 }),
         "drawn_empty"
+    );
+    assert_eq!(
+        tag(BoundaryReason::ShortRemainder {
+            cells: 0,
+            riders: 0
+        }),
+        "short_remainder"
     );
 }
 

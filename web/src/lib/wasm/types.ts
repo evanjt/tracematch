@@ -134,7 +134,8 @@ export type BoundaryReason =
       range: [number, number];
     }
   | { kind: 'seam_clip'; clipped_metres: number; kept_metres: number }
-  | { kind: 'drawn_empty'; contributors: number };
+  | { kind: 'drawn_empty'; contributors: number }
+  | { kind: 'short_remainder'; cells: number; riders: number };
 
 // A geolocated reason for a boundary, in place of a log line.
 export interface BoundaryRecord {

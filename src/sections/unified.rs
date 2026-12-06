@@ -377,6 +377,12 @@ pub enum BoundaryReason {
     /// went back to the orphan pool. The contributors are real; what is
     /// missing is a traversal of the line the section would have shown.
     DrawnEmpty { contributors: u32 },
+    /// Ground the orphan pool could not place: a remainder under the
+    /// section length floor, run by at least `min_activities` riders. It
+    /// was left over after the lines around it were accepted, so nothing
+    /// is drawn over it and the record is the only trace of the riders'
+    /// ground. `riders` is the distinct tracks that ran it.
+    ShortRemainder { cells: u32, riders: u32 },
 }
 
 /// A detection outcome that carries its explanations.
@@ -4952,6 +4958,32 @@ impl AcceptedGround<'_> {
     }
 }
 
+/// The record for a pooled remainder dropped under the section length
+/// floor, or `None` when too few riders ran it to be a section's worth.
+fn short_remainder_record(
+    cells: &[Cell],
+    riders: &TrackSet,
+    grid: &CellGrid,
+    config: &SectionConfig,
+) -> Option<BoundaryRecord> {
+    if cells.is_empty() || riders.len() < config.min_activities as usize {
+        return None;
+    }
+    let (lat, lng) = cells.iter().fold((0.0, 0.0), |(la, ln), c| {
+        let (cla, cln) = grid.centre_of(*c);
+        (la + cla, ln + cln)
+    });
+    Some(BoundaryRecord {
+        latitude: lat / cells.len() as f64,
+        longitude: lng / cells.len() as f64,
+        section_ids: Vec::new(),
+        reason: BoundaryReason::ShortRemainder {
+            cells: cells.len() as u32,
+            riders: riders.len() as u32,
+        },
+    })
+}
+
 /// The cells of a drawn node whose ground no accepted line represents:
 /// the ground that re-enters the queue as a remainder, in cell order.
 /// The cells under the drawn line and their eight neighbours leave
@@ -4966,6 +4998,20 @@ fn leftover_cells(
     cell_tracks: &CellMap<TrackSet>,
     ground: &AcceptedGround,
 ) -> Vec<Cell> {
+    let beside_line = cells_beside_line(polyline, cell_grid);
+    let mut free: Vec<Cell> = cells
+        .iter()
+        .copied()
+        .filter(|c| !beside_line.contains(c))
+        .filter(|c| !ground.represents_cell(*c, cell_grid, cell_tracks))
+        .collect();
+    free.sort_unstable();
+    free
+}
+
+/// The cells under a drawn line and their eight neighbours: the ring
+/// that leaves whoever rode it when the node re-queues its leftover.
+fn cells_beside_line(polyline: &[GpsPoint], cell_grid: &CellGrid) -> CellSet {
     let mut beside_line: CellSet = Default::default();
     for p in polyline {
         let c = cell_grid.cell_of(p.latitude, p.longitude);
@@ -4975,14 +5021,40 @@ fn leftover_cells(
             }
         }
     }
-    let mut free: Vec<Cell> = cells
+    beside_line
+}
+
+/// The ring cells a pooled remainder under the length floor takes in:
+/// held cells beside one of its cells whose riders and the remainder's
+/// are the same traffic, each sharing the bar of the other. A stretch run
+/// whole can be cut by a drawn line's ring into a half the ring dropped
+/// and a half the pool kept, each under the floor alone. The join stops at
+/// cells adjacent to the remainder and never chains, so the ring rule
+/// that frees ground beside a drawn line still holds for every other cell.
+fn ring_join(
+    remainder: &Supernode,
+    held: &CellSet,
+    cell_tracks: &CellMap<TrackSet>,
+    same_traffic: f64,
+) -> Vec<Cell> {
+    let mut joined: Vec<Cell> = held
         .iter()
         .copied()
-        .filter(|c| !beside_line.contains(c))
-        .filter(|c| !ground.represents_cell(*c, cell_grid, cell_tracks))
+        .filter(|h| {
+            let adjacent = remainder
+                .cells
+                .iter()
+                .any(|c| (c.0 - h.0).abs() <= 1 && (c.1 - h.1).abs() <= 1);
+            adjacent
+                && cell_tracks.get(h).is_some_and(|t| {
+                    !t.is_empty()
+                        && shares_traffic(t, &remainder.tracks, same_traffic)
+                        && shares_traffic(&remainder.tracks, t, same_traffic)
+                })
+        })
         .collect();
-    free.sort_unstable();
-    free
+    joined.sort_unstable();
+    joined
 }
 
 /// Maximal unrepresented runs of a probe, as half-open index ranges.
@@ -6185,35 +6257,51 @@ fn detect_for_cluster_with_grid(
     // like `sections`.
     let mut emitted_opportunity: Vec<usize> = Vec::new();
     let mut pooled_ever: CellSet = Default::default();
+    // Cells the ring of a drawn line kept out of its node's re-queue.
+    let mut ring_held: CellSet = Default::default();
     loop {
         lap!(4);
         let Some((mark, node, portions, score, shaped)) = queue.pop_front() else {
             // The pass drained: pool the orphaned ground and retry it.
-            // Cells already retried once and cells the accepted lines
-            // now stand on are dropped, so the salvage strictly
-            // shrinks and terminates.
+            // Cells already retried once are dropped, so the salvage
+            // strictly shrinks and terminates. A cell beside an
+            // accepted line stays: a short stretch the same riders run
+            // whole is judged as a remainder, and the selection backoff
+            // trims whatever the line already draws.
             let pool: Vec<Cell> = orphaned
                 .iter()
                 .copied()
                 .filter(|c| !pooled_ever.contains(c))
-                .filter(|c| {
-                    !AcceptedGround {
-                        points: &accepted_pts,
-                        tracks: &acc_tracks,
-                        grid: &backoff_grid,
-                        same_traffic,
-                        cell_size,
-                    }
-                    .represents_cell(*c, &coverage.grid, &coverage.cell_tracks)
-                })
                 .collect();
             orphaned.clear();
             if pool.is_empty() {
                 break;
             }
             pooled_ever.extend(pool.iter().copied());
-            for remainder in partition_pooled(&pool, coverage, same_traffic) {
+            for mut remainder in partition_pooled(&pool, coverage, same_traffic) {
                 if (remainder.cells.len() as f64) * cell_size < config.min_section_length {
+                    let joined =
+                        ring_join(&remainder, &ring_held, &coverage.cell_tracks, same_traffic);
+                    if ((remainder.cells.len() + joined.len()) as f64) * cell_size
+                        >= config.min_section_length
+                    {
+                        for c in &joined {
+                            ring_held.remove(c);
+                            remainder
+                                .tracks
+                                .extend(coverage.cell_tracks[c].iter().copied());
+                        }
+                        remainder.cells.extend(joined);
+                        remainder.cells.sort_unstable();
+                    }
+                }
+                if (remainder.cells.len() as f64) * cell_size < config.min_section_length {
+                    records.extend(short_remainder_record(
+                        &remainder.cells,
+                        &remainder.tracks,
+                        &coverage.grid,
+                        config,
+                    ));
                     continue;
                 }
                 let rem_portions = portions_for_memo(
@@ -7507,6 +7595,8 @@ fn detect_for_cluster_with_grid(
             // within a cell of accepted geometry sharing their traffic,
             // are dropped rather than re-queued (they would only back
             // off), so every re-queue shrinks and the loop terminates.
+            let beside = cells_beside_line(&section.polyline, &coverage.grid);
+            ring_held.extend(node.cells.iter().copied().filter(|c| beside.contains(c)));
             let free = leftover_cells(
                 &node.cells,
                 &section.polyline,
@@ -12177,6 +12267,61 @@ mod tests {
             represents(60.0, &TrackSet::default(), &foreign),
             "a cell with no recorded traffic is drawn by any line within reach"
         );
+    }
+
+    #[test]
+    fn a_ring_cell_with_the_remainders_traffic_joins_it_before_the_floor() {
+        let riders: TrackSet = (0u32..12).collect();
+        let crowd: TrackSet = (0u32..42).collect();
+        let few: TrackSet = (30u32..34).collect();
+        let remainder = Supernode {
+            cells: vec![(10, 10)],
+            tracks: riders.clone(),
+        };
+        let cell_tracks: CellMap<TrackSet> = [
+            ((10, 10), riders.clone()),
+            ((10, 11), riders.clone()),
+            ((10, 12), riders.clone()),
+            ((11, 9), crowd),
+            ((9, 10), few),
+        ]
+        .into_iter()
+        .collect();
+        let held: CellSet = [(10, 11), (10, 12), (11, 9), (9, 10), (30, 30)]
+            .into_iter()
+            .collect();
+        let joined = ring_join(&remainder, &held, &cell_tracks, 0.5);
+        assert_eq!(
+            joined,
+            vec![(10, 11)],
+            "only an adjacent ring cell of the same traffic joins: not a \
+             cell two away, a crowded one or a quiet one"
+        );
+        assert!(ring_join(&remainder, &CellSet::default(), &cell_tracks, 0.5).is_empty());
+    }
+
+    #[test]
+    fn a_short_pooled_remainder_run_by_enough_riders_is_named() {
+        let grid = CellGrid::new(100.0, 46.0);
+        let config = SectionConfig::default();
+        let cells: Vec<Cell> = vec![(51_312, 5_675)];
+        let riders: TrackSet = (0u32..12).collect();
+        let record = short_remainder_record(&cells, &riders, &grid, &config)
+            .expect("12 riders ran ground the pool dropped");
+        assert!(matches!(
+            record.reason,
+            BoundaryReason::ShortRemainder {
+                cells: 1,
+                riders: 12
+            }
+        ));
+        let (lat, lng) = grid.centre_of(cells[0]);
+        assert_eq!((record.latitude, record.longitude), (lat, lng));
+        assert!(record.section_ids.is_empty());
+
+        let few: TrackSet = (0u32..config.min_activities - 1).collect();
+        assert!(short_remainder_record(&cells, &few, &grid, &config).is_none());
+        assert!(short_remainder_record(&[], &riders, &grid, &config).is_none());
     }
 
     #[test]
