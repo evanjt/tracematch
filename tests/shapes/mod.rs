@@ -898,6 +898,36 @@ pub fn shredded_corridor() -> Vec<(String, Vec<GpsPoint>)> {
     out
 }
 
+/// Sixteen outings ride a 1000 m corridor; twelve of them also ride a
+/// 400 m detour off it at 300 m, out and back along one line. The whole
+/// scene sits 20 m east of the origin, which puts the detour's cells
+/// on the grid where the corridor's drawn line leaves one ring cell and
+/// one cell beyond it, each carrying only the detour's twelve riders.
+pub fn corridor_with_a_detour() -> Vec<(String, Vec<GpsPoint>)> {
+    const EAST_M: f64 = 20.0;
+    (0..16)
+        .map(|i| {
+            let f = i as f64;
+            let waypoints: Vec<(f64, f64)> = if i < 12 {
+                vec![
+                    (-8.0 * f, 0.0),
+                    (300.0, 0.0),
+                    (300.0, 400.0),
+                    (300.0, 0.0),
+                    (1000.0 + 8.0 * f, 0.0),
+                ]
+            } else {
+                vec![(-8.0 * f, 0.0), (1000.0 + 8.0 * f, 0.0)]
+            };
+            let shifted: Vec<(f64, f64)> = waypoints.iter().map(|p| (p.0 + EAST_M, p.1)).collect();
+            (
+                format!("detour_{}", i),
+                track(&wobble(&densify(&shifted), HUMAN_WOBBLE_M, f * 0.7)),
+            )
+        })
+        .collect()
+}
+
 /// Interval sessions on a small oval: stem in, ten laps, stem home.
 /// The oval spans only a couple of evidence cells, so the mouth cell
 /// blends lap and stem ground and the usage boundary cannot separate

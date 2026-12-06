@@ -2798,3 +2798,32 @@ fn a_straight_stretch_survives_a_folded_neighbour_sharing_its_end() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn a_detour_split_by_a_drawn_lines_ring_is_still_drawn() {
+    // Scenario: twelve of sixteen outings ride a 400 m detour off a
+    // corridor, out and back along one line. The corridor's line leaves
+    // the detour's cell beside it held back and one cell beyond it
+    // pooled, each under the 150 m floor alone, both carrying only the
+    // twelve detour riders.
+    // Expected behaviour: the held cell joins the pooled one before the
+    // floor, so the detour is drawn with its riders' traversals instead
+    // of vanishing.
+    let tracks = shapes::corridor_with_a_detour();
+    let sections = detect(&tracks);
+    dump(&sections);
+    assert_catalogue_invariants(&tracks, &sections);
+    let detour = metre_samples(&[(320.0, 130.0), (320.0, 390.0)], 10.0);
+    let drawn: Vec<&FrequentSection> = sections
+        .iter()
+        .filter(|s| coverage(&detour, std::slice::from_ref(s), 30.0) >= 0.9)
+        .collect();
+    assert!(
+        drawn.iter().any(|s| s.visit_count >= 12),
+        "no section over the detour with its twelve riders: {:?}",
+        sections
+            .iter()
+            .map(|s| (s.distance_meters.round(), s.visit_count))
+            .collect::<Vec<_>>()
+    );
+}
