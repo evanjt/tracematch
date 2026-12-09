@@ -448,6 +448,24 @@ pub(crate) fn detect_direction_robust(
         return Direction::Same;
     }
 
+    // A pass whose ends sit well apart on the line travels the way they say,
+    // whatever turns it makes between them (a hairpin can sample as many
+    // forward steps as backward ones). Ends close together, as on a loop,
+    // fall through to the vote below.
+    if let (Some(first), Some(last)) = (track_portion.first(), track_portion.last())
+        && let (Some((a, _)), Some((b, _))) = (
+            ref_tree.nearest(&[first.latitude, first.longitude]),
+            ref_tree.nearest(&[last.latitude, last.longitude]),
+        )
+        && a.abs_diff(b) >= reference.len() / 4
+    {
+        return if b < a {
+            Direction::Reverse
+        } else {
+            Direction::Same
+        };
+    }
+
     // Count how many times consecutive samples go forward vs backward on the reference
     let mut forward_count = 0;
     let mut backward_count = 0;
@@ -685,6 +703,30 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// A pass that starts at the far end, runs to the near end and turns back
+    /// up the line to a third of the way travels against the line, even
+    /// though as many of its samples move forward as backward.
+    #[test]
+    fn a_hairpin_pass_is_flagged_by_its_net_travel() {
+        let reference = make_linear_reference(50);
+        let at = |frac: f64| {
+            let idx = (frac * (reference.len() - 1) as f64).round() as usize;
+            reference[idx]
+        };
+        let mut track = Vec::new();
+        for i in 0..8 {
+            track.push(at(1.0 - i as f64 / 7.0));
+        }
+        for i in 1..=12 {
+            track.push(at(0.3 * i as f64 / 12.0));
+        }
+        let tree = build_rtree(&reference);
+        assert_eq!(
+            detect_direction_robust(&track, &reference, &tree),
+            Direction::Reverse
+        );
     }
 
     /// Create a track that goes forward/reverse over the reference for `passes` passes

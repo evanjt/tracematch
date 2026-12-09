@@ -1749,6 +1749,10 @@ fn simple_pass_ranges(pts: &[GpsPoint], fine: &CellGrid, tun: &Tunables) -> Vec<
     let mut out: Vec<(usize, usize)> = Vec::new();
     // One map across resumes, so each resume reuses the last one's buckets.
     let mut visited = CellMap::default();
+    // The previous pass's points by cell, kept in step with `out`'s last
+    // range: extended when a cut is rejoined, rebuilt when one counts.
+    let mut prev_points = PassPoints::new(ref_lat, GROUND_TOL_M);
+    let mut candidates: Vec<u32> = Vec::new();
     let mut base = 0usize;
     while base + 1 < pts.len() {
         let (s, e) = simple_pass_range(&pts[base..], fine, tun, &mut visited);
@@ -1761,32 +1765,104 @@ fn simple_pass_ranges(pts: &[GpsPoint], fine: &CellGrid, tun: &Tunables) -> Vec<
         match out.last_mut() {
             Some(prev) => {
                 let reach = RunReach::new(&pts[next.0..next.1], ref_lat, GROUND_TOL_M);
-                if covers_majority(&pts[prev.0..prev.1], &reach) {
+                prev_points.candidates(&reach, &mut candidates);
+                if covers_majority(pts, prev.1 - prev.0, &candidates, &reach) {
                     out.push(next);
+                    prev_points.reset(pts, next.0..next.1);
                 } else {
+                    prev_points.extend(pts, prev.1..next.1);
                     prev.1 = next.1;
                 }
             }
-            None => out.push(next),
+            None => {
+                out.push(next);
+                prev_points.reset(pts, next.0..next.1);
+            }
         }
         base += e;
     }
     out
 }
 
-/// Whether `reach` covers at least half of `prev`. Stops probing once the
-/// count is settled either way, since each probe is a grid search.
-fn covers_majority(prev: &[GpsPoint], reach: &RunReach) -> bool {
-    let len = prev.len();
+/// A pass's points bucketed on the cell [`SegmentIndex`] searches, so the
+/// points a run can cover are found without visiting the rest.
+struct PassPoints {
+    cell_m: f64,
+    m_lat: f64,
+    m_lng: f64,
+    grid: CellMap<Vec<u32>>,
+    /// Cells already gathered by the current [`PassPoints::candidates`] call.
+    seen: CellMap<()>,
+}
+
+impl PassPoints {
+    fn new(ref_lat: f64, cell_m: f64) -> Self {
+        PassPoints {
+            cell_m,
+            m_lat: M_PER_DEG_LAT,
+            m_lng: M_PER_DEG_LNG_EQUATOR * ref_lat.to_radians().cos(),
+            grid: Default::default(),
+            seen: Default::default(),
+        }
+    }
+
+    fn reset(&mut self, pts: &[GpsPoint], range: std::ops::Range<usize>) {
+        for v in self.grid.values_mut() {
+            v.clear();
+        }
+        self.extend(pts, range);
+    }
+
+    fn extend(&mut self, pts: &[GpsPoint], range: std::ops::Range<usize>) {
+        for i in range {
+            // The same projection and floor as `SegmentIndex::cell_of`.
+            let cell = (
+                (pts[i].latitude * self.m_lat / self.cell_m).floor() as i32,
+                (pts[i].longitude * self.m_lng / self.cell_m).floor() as i32,
+            );
+            self.grid.entry(cell).or_default().push(i as u32);
+        }
+    }
+
+    /// Every point whose cell lies within the search's reach of one of the
+    /// run's cells, in no particular order. Any other point is a certain
+    /// miss for [`SegmentIndex::near`], which reads no further.
+    fn candidates(&mut self, reach: &RunReach, out: &mut Vec<u32>) {
+        out.clear();
+        self.seen.clear();
+        for &(cy, cx) in reach.index.grid.keys() {
+            for (dy, dx) in NEAR_CELLS {
+                let cell = (cy + dy, cx + dx);
+                if self.seen.insert(cell, ()).is_some() {
+                    continue;
+                }
+                if let Some(v) = self.grid.get(&cell) {
+                    out.extend_from_slice(v);
+                }
+            }
+        }
+    }
+}
+
+/// Whether the run behind `candidates`, the only points of the previous
+/// pass it can reach, covers at least half of the pass's `len` points.
+/// Stops probing once the count is settled either way, since each probe is
+/// a grid search.
+fn covers_majority(pts: &[GpsPoint], len: usize, candidates: &[u32], reach: &RunReach) -> bool {
+    if 2 * candidates.len() < len {
+        return false;
+    }
     let mut covered = 0usize;
-    for (k, p) in prev.iter().enumerate() {
+    for (k, &i) in candidates.iter().enumerate() {
         if 2 * covered >= len {
             return true;
         }
-        if 2 * (covered + (len - k)) < len {
+        if 2 * (covered + (candidates.len() - k)) < len {
             return false;
         }
-        if reach.near(p) {
+        #[cfg(feature = "counters")]
+        COVERS_PROBES.with(|n| n.set(n.get() + 1));
+        if reach.near(&pts[i as usize]) {
             covered += 1;
         }
     }
@@ -3863,11 +3939,62 @@ fn counted_leg_start(track: &[GpsPoint], leg: (usize, usize), config: &SectionCo
     leg.0
 }
 
+/// Relative band around a squared tolerance inside which
+/// [`SegmentIndex::near`] asks `hypot`. Derived from the rounding of the
+/// two: a squared distance carries a few units in the last place, about
+/// 1e-15, and `hypot` under one, so outside this band they cannot disagree.
+const SQ_BAND: f64 = 1e-9;
+
+/// The 5 by 5 block [`SegmentIndex::near`] reads, as (row, column)
+/// offsets: the centre cell, then the ring around it, then the outer ring.
+const NEAR_CELLS: [(i32, i32); 25] = near_cells();
+
+const fn near_cells() -> [(i32, i32); 25] {
+    let mut out = [(0, 0); 25];
+    let mut n = 0;
+    let mut ring = 0;
+    while ring <= 2 {
+        let mut dy: i32 = -2;
+        while dy <= 2 {
+            let mut dx: i32 = -2;
+            while dx <= 2 {
+                let r = if dy.abs() > dx.abs() {
+                    dy.abs()
+                } else {
+                    dx.abs()
+                };
+                if r == ring {
+                    out[n] = (dy, dx);
+                    n += 1;
+                }
+                dx += 1;
+            }
+            dy += 1;
+        }
+        ring += 1;
+    }
+    out
+}
+
+#[cfg(feature = "counters")]
+thread_local! {
+    /// Segments [`SegmentIndex::near`] has measured on this thread, which a
+    /// test reads in place of a clock.
+    static NEAR_SEGMENT_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Points [`covers_majority`] has asked a resumed stretch about on this
+    /// thread.
+    static COVERS_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A polyline's segments in local metres, indexed on a grid whose cell is
 /// the tolerance it is asked about, so whether a point lies within that
 /// tolerance of the polyline reads at most two rings of cells.
 struct SegmentIndex {
     cell_m: f64,
+    /// `cell_m` squared, shrunk and grown by [`SQ_BAND`]: a squared
+    /// distance below the first is near and one above the second is not.
+    inside_sq: f64,
+    outside_sq: f64,
     m_lat: f64,
     m_lng: f64,
     segments: Vec<((f64, f64), (f64, f64))>,
@@ -3878,6 +4005,8 @@ impl SegmentIndex {
     fn new(points: &[GpsPoint], ref_lat: f64, cell_m: f64) -> Self {
         let mut index = SegmentIndex {
             cell_m,
+            inside_sq: cell_m * cell_m * (1.0 - SQ_BAND),
+            outside_sq: cell_m * cell_m * (1.0 + SQ_BAND),
             m_lat: M_PER_DEG_LAT,
             m_lng: M_PER_DEG_LNG_EQUATOR * ref_lat.to_radians().cos(),
             segments: Vec::with_capacity(points.len().saturating_sub(1)),
@@ -3923,26 +4052,38 @@ impl SegmentIndex {
     }
 
     /// Whether `p` lies within the index's cell of the polyline.
+    ///
+    /// Only whether any segment is near is answered, so the cells are read
+    /// from the point's own outwards: a point on the polyline meets a near
+    /// segment in its own cell, and the outer ring, which can hold one only
+    /// at the very edge of the tolerance, is read last.
     fn near(&self, p: &GpsPoint) -> bool {
         let q = self.xy(p);
         let c = self.cell_of(q);
-        for dy in -2..=2i32 {
-            for dx in -2..=2i32 {
-                let Some(v) = self.grid.get(&(c.0 + dy, c.1 + dx)) else {
-                    continue;
+        for (dy, dx) in NEAR_CELLS {
+            let Some(v) = self.grid.get(&(c.0 + dy, c.1 + dx)) else {
+                continue;
+            };
+            for &i in v {
+                #[cfg(feature = "counters")]
+                NEAR_SEGMENT_TESTS.with(|n| n.set(n.get() + 1));
+                let (a, b) = self.segments[i as usize];
+                let (sx, sy) = (b.0 - a.0, b.1 - a.1);
+                let l2 = sx * sx + sy * sy;
+                let f = if l2 > 0.0 {
+                    (((q.0 - a.0) * sx + (q.1 - a.1) * sy) / l2).clamp(0.0, 1.0)
+                } else {
+                    0.0
                 };
-                for &i in v {
-                    let (a, b) = self.segments[i as usize];
-                    let (sx, sy) = (b.0 - a.0, b.1 - a.1);
-                    let l2 = sx * sx + sy * sy;
-                    let f = if l2 > 0.0 {
-                        (((q.0 - a.0) * sx + (q.1 - a.1) * sy) / l2).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    if f64::hypot(q.0 - (a.0 + sx * f), q.1 - (a.1 + sy * f)) <= self.cell_m {
-                        return true;
-                    }
+                let (ex, ey) = (q.0 - (a.0 + sx * f), q.1 - (a.1 + sy * f));
+                // The square settles all but a hair's breadth either side of
+                // the tolerance, far wider than its rounding, and `hypot`
+                // judges that band, so every answer is the one it gives.
+                let d2 = ex * ex + ey * ey;
+                if d2 < self.inside_sq
+                    || (d2 <= self.outside_sq && f64::hypot(ex, ey) <= self.cell_m)
+                {
+                    return true;
                 }
             }
         }
@@ -10678,6 +10819,210 @@ mod tests {
     }
 
     use super::*;
+
+    fn winding_line(points: usize) -> Vec<GpsPoint> {
+        let (mut lat, mut lng, mut heading) = (46.2_f64, 7.35_f64, 0.3_f64);
+        let mut s = 7_u64;
+        (0..points)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                heading += ((s >> 33) as f64 / f64::from(u32::MAX) - 0.5) * 0.3;
+                lat += 8.0 * heading.cos() / M_PER_DEG_LAT;
+                lng += 8.0 * heading.sin() / (M_PER_DEG_LNG_EQUATOR * lat.to_radians().cos());
+                GpsPoint::new(lat, lng)
+            })
+            .collect()
+    }
+
+    /// Whether `q` lies within `cell_m` of any segment, measuring every one.
+    fn near_by_every_segment(index: &SegmentIndex, q: (f64, f64)) -> bool {
+        index.segments.iter().any(|&(a, b)| {
+            let (sx, sy) = (b.0 - a.0, b.1 - a.1);
+            let l2 = sx * sx + sy * sy;
+            let f = if l2 > 0.0 {
+                (((q.0 - a.0) * sx + (q.1 - a.1) * sy) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            f64::hypot(q.0 - (a.0 + sx * f), q.1 - (a.1 + sy * f)) <= index.cell_m
+        })
+    }
+
+    /// Scenario: points on a winding line, beside it, and at, just inside and
+    /// just outside the tolerance from it.
+    ///
+    /// Expected behaviour: the index answers exactly as measuring every
+    /// segment does, the edge of the tolerance included.
+    #[test]
+    fn segment_index_near_matches_measuring_every_segment() {
+        let line = winding_line(400);
+        let tol = 12.0;
+        let index = SegmentIndex::new(&line, line[0].latitude, tol);
+        let mut checked = 0;
+        for w in line.windows(2) {
+            let (a, b) = (index.xy(&w[0]), index.xy(&w[1]));
+            let (mx, my) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+            let len = f64::hypot(b.0 - a.0, b.1 - a.1);
+            let (nx, ny) = (-(b.1 - a.1) / len, (b.0 - a.0) / len);
+            for d in [
+                0.0,
+                3.0,
+                tol * (1.0 - 1e-12),
+                tol,
+                tol * (1.0 + 1e-12),
+                tol * 1.5,
+                tol * 2.5,
+            ] {
+                for side in [-1.0, 1.0] {
+                    let q = (mx + side * d * nx, my + side * d * ny);
+                    let p = GpsPoint::new(q.1 / index.m_lat, q.0 / index.m_lng);
+                    let q = index.xy(&p);
+                    assert_eq!(
+                        index.near(&p),
+                        near_by_every_segment(&index, q),
+                        "offset {d} m"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 5000);
+    }
+
+    /// Scenario: a ride that runs the line, each point within a metre of it.
+    ///
+    /// Expected behaviour: each point settles in its own cell, so the index
+    /// measures a handful of segments for it, not the whole block's.
+    #[cfg(feature = "counters")]
+    #[test]
+    fn a_point_on_the_line_settles_in_its_own_cell() {
+        let line = winding_line(2000);
+        let index = SegmentIndex::new(&line, line[0].latitude, 12.0);
+        NEAR_SEGMENT_TESTS.with(|n| n.set(0));
+        for p in &line {
+            assert!(index.near(p));
+        }
+        let per_point = NEAR_SEGMENT_TESTS.with(std::cell::Cell::get) as f64 / line.len() as f64;
+        assert!(per_point < 10.0, "{per_point:.1} segments measured a point");
+    }
+
+    /// The splitter as it ran when every point of the previous pass was
+    /// probed for each resumed stretch.
+    fn simple_pass_ranges_by_full_probe(
+        pts: &[GpsPoint],
+        fine: &CellGrid,
+        tun: &Tunables,
+    ) -> Vec<(usize, usize)> {
+        let ref_lat = pts.iter().map(|p| p.latitude).fold(f64::MIN, f64::max);
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut visited = CellMap::default();
+        let mut base = 0usize;
+        while base + 1 < pts.len() {
+            let (s, e) = simple_pass_range(&pts[base..], fine, tun, &mut visited);
+            if e <= s + 1 {
+                break;
+            }
+            let next = (base + s, base + e);
+            match out.last_mut() {
+                Some(prev) => {
+                    let reach = RunReach::new(&pts[next.0..next.1], ref_lat, GROUND_TOL_M);
+                    let prev_pts = &pts[prev.0..prev.1];
+                    let covered = prev_pts.iter().filter(|p| reach.near(p)).count();
+                    if 2 * covered >= prev_pts.len() {
+                        out.push(next);
+                    } else {
+                        prev.1 = next.1;
+                    }
+                }
+                None => out.push(next),
+            }
+            base += e;
+        }
+        out
+    }
+
+    /// A long ride of straight legs with a short sharp spur every few
+    /// hundred metres, which the splitter cuts and rejoins, plus a return
+    /// leg now and then that it keeps.
+    fn ride_with_false_cuts(spurs: usize, seed: u64) -> Vec<GpsPoint> {
+        let mut state = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let mut next = move |n: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let (mut x, mut y) = (0.0_f64, 0.0_f64);
+        let mut corners = vec![(x, y)];
+        for k in 0..spurs {
+            let leg = 150.0 + next(200) as f64;
+            let rise = (next(60) as f64) - 30.0;
+            x += leg;
+            y += rise;
+            corners.push((x, y));
+            let spur = 20.0 + next(40) as f64;
+            corners.push((x + spur, y + 15.0));
+            corners.push((x + 5.0, y + 2.0));
+            if k % 25 == 24 {
+                // A return along the ground just ridden.
+                let back = corners[corners.len() - 40.min(corners.len() - 1)];
+                corners.push((back.0, back.1 + 8.0));
+                corners.push((x + 5.0, y + 8.0));
+            }
+        }
+        sampled(&corners)
+    }
+
+    /// Scenario: rides with many cuts the splitter rejoins and some it
+    /// keeps.
+    /// Expected behaviour: probing only the previous pass's points that a
+    /// resumed stretch can reach leaves every range as probing them all did.
+    #[test]
+    fn candidate_probing_keeps_every_range() {
+        let line = sampled(&[(0.0, 0.0), (500.0, 0.0)]);
+        let matcher = LineMatcher::new(&line, &SectionConfig::default());
+        let mut kept = 0;
+        let mut rejoined = 0;
+        for seed in 0..12 {
+            let track = ride_with_false_cuts(60 + 10 * seed as usize, seed);
+            let got = simple_pass_ranges(&track, &matcher.pass_grid, &Tunables::DEFAULT);
+            let want =
+                simple_pass_ranges_by_full_probe(&track, &matcher.pass_grid, &Tunables::DEFAULT);
+            assert_eq!(got, want, "seed {seed}");
+            kept += got.len();
+            rejoined += 1;
+        }
+        assert!(kept > 12 && rejoined == 12);
+    }
+
+    /// Scenario: a long ride that the splitter cuts many times and rejoins.
+    /// Expected behaviour: the work to settle the cuts follows the stretches
+    /// that can be covered, not the growing pass, so it stays near the
+    /// ride's point count.
+    #[cfg(feature = "counters")]
+    #[test]
+    fn covering_work_does_not_grow_with_the_pass() {
+        let line = sampled(&[(0.0, 0.0), (500.0, 0.0)]);
+        let matcher = LineMatcher::new(&line, &SectionConfig::default());
+        let track = ride_with_false_cuts(600, 7);
+        COVERS_PROBES.with(|n| n.set(0));
+        let got = simple_pass_ranges(&track, &matcher.pass_grid, &Tunables::DEFAULT);
+        let probes = COVERS_PROBES.with(std::cell::Cell::get);
+        eprintln!(
+            "points {} ranges {} probes {probes}",
+            track.len(),
+            got.len()
+        );
+        assert!(
+            probes < track.len() as u64,
+            "{probes} probes for {} points",
+            track.len()
+        );
+    }
 
     #[test]
     fn node_cell_sets_iterate_in_a_fixed_order() {
