@@ -1215,6 +1215,76 @@ fn persona_racer_hill_is_single_passed() {
 
 // ----------------------------------- rule 9: boundaries explain themselves
 
+/// A long street ridden end to end by `through` outings, and `detour`
+/// outings that leave it for a path `gap` metres north over its middle
+/// stretch and rejoin it.
+fn street_with_detour(through: usize, detour: usize, gap: f64) -> Tracks {
+    let street = shapes::densify(&[(0.0, 0.0), (1200.0, 0.0)]);
+    let bypass = shapes::densify(&[
+        (0.0, 0.0),
+        (500.0, 0.0),
+        (500.0, gap),
+        (700.0, gap),
+        (700.0, 0.0),
+        (1200.0, 0.0),
+    ]);
+    let ride = |name: &str, i: usize, path: &[(f64, f64)]| {
+        (
+            format!("{name}_{i}"),
+            shapes::track(&shapes::wobble(
+                path,
+                shapes::HUMAN_WOBBLE_M,
+                i as f64 * 0.7,
+            )),
+        )
+    };
+    (0..through)
+        .map(|i| ride("street", i, &street))
+        .chain((0..detour).map(|i| ride("bypass", i, &bypass)))
+        .collect()
+}
+
+#[test]
+fn a_path_beside_a_drawn_street_run_by_enough_riders_is_named() {
+    // Scenario: fourteen outings ride a street end to end and seven
+    // others leave it for a path 55 m north over 200 m, then rejoin it.
+    // The path lies within a cell of the street, so the backoff reads it
+    // as represented by the street, and beyond the ground tolerance, so
+    // no accepted line is within reach of it.
+    // Expected behaviour: the street is the one line drawn, and a
+    // record with no section names the path and the seven who ran it.
+    let tracks = street_with_detour(14, 7, 55.0);
+    let out = detect_sections_explained(
+        &tracks,
+        &[],
+        &shapes::pooled(&tracks),
+        &config(),
+        &Tunables::DEFAULT,
+    );
+    assert_eq!(out.sections.len(), 1, "{:?}", out.boundaries);
+    let path = shapes::to_gps(600.0, 55.0);
+    let named = out.boundaries.iter().find(|r| {
+        r.section_ids.is_empty()
+            && matches!(r.reason, BoundaryReason::DrawnPopulation { .. })
+            && haversine_distance(&GpsPoint::new(r.latitude, r.longitude), &path) < 100.0
+    });
+    let Some(record) = named else {
+        panic!("no record names the path: {:?}", out.boundaries);
+    };
+    let BoundaryReason::DrawnPopulation {
+        kept,
+        floor,
+        representative,
+        ..
+    } = &record.reason
+    else {
+        unreachable!()
+    };
+    assert_eq!(*kept, 7);
+    assert!(*floor <= *kept, "floor {floor} above the {kept} who ran it");
+    assert!(representative.starts_with("bypass_"), "{representative}");
+}
+
 #[test]
 fn boundaries_explain_the_cuts() {
     // Every surviving cut carries its mechanism and numbers as data.

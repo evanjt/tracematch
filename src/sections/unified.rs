@@ -352,6 +352,11 @@ pub enum BoundaryReason {
     /// of that pass lies on the section's ground that no accepted line
     /// represents. Then `kept` meets `floor`, the pass is named by
     /// `representative` and `range`, and no section carries the record.
+    /// A stretch of a section's riders' passes a section's length long, on
+    /// that section's ground and further than the ground tolerance from
+    /// every accepted line, is named the same way when enough riders ran
+    /// it whole: the backoff reads it as represented by a line within a
+    /// cell of it, so it never becomes a candidate.
     DrawnPopulation {
         kept: u32,
         floor: u32,
@@ -5407,6 +5412,73 @@ fn undrawn_long_pass(
     })
 }
 
+/// The longest stretch of a section's riders' passes, on the section's
+/// ground, that lies further than the ground tolerance from every accepted
+/// line, when enough riders ran it whole to stand on their own. A line
+/// drawn within a cell of this ground, run by traffic that shares the
+/// section's, represents it to the backoff, so the stretch is never a
+/// candidate and, without this, leaves no trace. `None` when no stretch a
+/// section's length is off every line, or too few riders run it whole.
+#[allow(clippy::too_many_arguments)]
+fn stranded_stretch(
+    node: &EmittedNode,
+    lines: &[RunReach],
+    cell_grid: &CellGrid,
+    sport_tracks: &[(&str, &[GpsPoint])],
+    ref_lat: f64,
+    config: &SectionConfig,
+    epochs: &[Option<i64>],
+    span_s: i64,
+) -> Option<UndrawnPass> {
+    let on_node = |p: &GpsPoint| {
+        node.cells
+            .contains(&cell_grid.cell_of(p.latitude, p.longitude))
+    };
+    let mut stretches: Vec<Portion> = Vec::new();
+    for &(t, s, e, _) in node.portions {
+        let pts = &sport_tracks[t].1[s..e];
+        for (a, b) in ground_runs_by(pts.len(), |i| {
+            on_node(&pts[i]) && !lines.iter().any(|l| l.near(&pts[i]))
+        }) {
+            let metres: f64 = pts[a..b]
+                .windows(2)
+                .map(|w| crate::geo_utils::haversine_distance(&w[0], &w[1]))
+                .sum();
+            if metres >= config.min_section_length {
+                stretches.push((t, s + a, s + b, metres));
+            }
+        }
+    }
+    stretches.sort_by(|a, b| {
+        b.3.partial_cmp(&a.3)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+            .then(a.1.cmp(&b.1))
+    });
+    let pass = *stretches.first()?;
+    let line = &sport_tracks[pass.0].1[pass.1..pass.2];
+    let whole: Vec<Portion> = stretches
+        .iter()
+        .copied()
+        .filter(|&(t, s, e, _)| {
+            let reach = RunReach::new(&sport_tracks[t].1[s..e], ref_lat, GROUND_TOL_M);
+            let near = line.iter().filter(|p| reach.near(p)).count();
+            near as f64 >= 0.9 * line.len() as f64
+        })
+        .collect();
+    if !has_support(&whole, pass.3, config, node.opportunity, epochs, span_s) {
+        return None;
+    }
+    let floor =
+        required_for_portions(&whole, pass.3, node.opportunity).max(config.min_activities as usize);
+    Some(UndrawnPass {
+        pass,
+        at: line[line.len() / 2],
+        kept: u32::try_from(occasion_support(&whole, epochs).0).unwrap_or(u32::MAX),
+        floor: u32::try_from(floor).unwrap_or(u32::MAX),
+    })
+}
+
 /// What a section's line was before the chain alignment re-cut it, so a
 /// recount that finds nothing on the new line can put the old one back.
 struct Realigned {
@@ -7843,6 +7915,10 @@ fn detect_for_cluster_with_grid(
         same_traffic,
         cell_size,
     };
+    let drawn_lines: Vec<RunReach> = sections
+        .iter()
+        .map(|s| RunReach::new(&s.polyline, coverage.ref_lat, GROUND_TOL_M))
+        .collect();
     let mut named: HashSet<(usize, usize, usize)> = HashSet::new();
     for (i, section) in sections.iter().enumerate() {
         let node = EmittedNode {
@@ -7860,7 +7936,19 @@ fn detect_for_cluster_with_grid(
             config,
             &epochs,
             span_s,
-        ) else {
+        )
+        .or_else(|| {
+            stranded_stretch(
+                &node,
+                &drawn_lines,
+                &coverage.grid,
+                sport_tracks,
+                coverage.ref_lat,
+                config,
+                &epochs,
+                span_s,
+            )
+        }) else {
             continue;
         };
         if !named.insert((drop.pass.0, drop.pass.1, drop.pass.2)) {
