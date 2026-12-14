@@ -9700,6 +9700,18 @@ impl ClusterEvidence {
     }
 }
 
+/// The callback a fold reports to after each cluster it cuts.
+pub type FoldObserver<'a> = dyn FnMut(usize, usize, &SectionEvidenceCache) -> ControlFlow<()> + 'a;
+
+/// A fold ended by its observer before every dirty cluster was cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoldStopped {
+    /// Clusters cut before the stop.
+    pub done: usize,
+    /// Dirty clusters the fold started with.
+    pub total: usize,
+}
+
 /// The fold entry: fold new activities into an existing Unified catalogue
 /// using the persisted per-cluster evidence in `cache`. Order-free and equal
 /// to the [`detect_batch`] over `input` (same per-cluster
@@ -9723,16 +9735,7 @@ impl ClusterEvidence {
 /// evidence supports, only which cut is emitted for ground already spoken
 /// for, so the catalogue under `SectionUpdatePolicy::default()` is the one
 /// the batch-parity gates measure.
-
-/// A fold ended by its observer before every dirty cluster was cut.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FoldStopped {
-    /// Clusters cut before the stop.
-    pub done: usize,
-    /// Dirty clusters the fold started with.
-    pub total: usize,
-}
-
+///
 /// `observe` reports after each cluster the fold cuts: `(done, total, cache)`,
 /// the cache as it stands with that cluster clean. A caller persisting
 /// [`SectionEvidenceCache::checkpoint`] there can resume a killed fold with no
@@ -9751,14 +9754,13 @@ pub fn detect_fold(
     new_activity_ids: &[&str],
     config: &SectionConfig,
     policy: &SectionUpdatePolicy,
-    observe: Option<&mut dyn FnMut(usize, usize, &SectionEvidenceCache) -> ControlFlow<()>>,
+    observe: Option<&mut FoldObserver<'_>>,
 ) -> Result<IncrementalResult, FoldStopped> {
     let mut never_stops = |_: usize, _: usize, _: &SectionEvidenceCache| ControlFlow::Continue(());
-    let observe: &mut dyn FnMut(usize, usize, &SectionEvidenceCache) -> ControlFlow<()> =
-        match observe {
-            Some(observe) => observe,
-            None => &mut never_stops,
-        };
+    let observe: &mut FoldObserver<'_> = match observe {
+        Some(observe) => observe,
+        None => &mut never_stops,
+    };
     let no_epochs = HashMap::new();
     let start_epochs = input.start_epochs.unwrap_or(&no_epochs);
     let DetectInput {

@@ -64,7 +64,7 @@ fn project_onto_line_reports_gap_and_distance_along() {
 fn project_onto_line_empty_and_single_point_lines_have_no_projection() {
     let at = GpsPoint::new(47.0, 8.0);
     assert!(project_onto_line(&[], &at, LineTie::Earliest).is_none());
-    assert!(project_onto_line(&[at.clone()], &at, LineTie::LowestAlong).is_none());
+    assert!(project_onto_line(std::slice::from_ref(&at), &at, LineTie::LowestAlong).is_none());
 }
 
 #[test]
