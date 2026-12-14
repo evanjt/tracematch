@@ -13,8 +13,7 @@ use std::collections::HashMap;
 use bitwise::catalogue_digest;
 use tracematch::scenarios::{LifecycleActivity, LifecycleConfig, LifecycleCorpus};
 use tracematch::{
-    GpsPoint, SectionConfig, SectionEvidenceCache, SectionUpdatePolicy,
-    detect_sections_incremental_dated,
+    DetectInput, GpsPoint, SectionConfig, SectionEvidenceCache, SectionUpdatePolicy, detect_fold,
 };
 
 const NOT_PERSISTED: [&str; 3] = ["cell_sets", "track_portions", "support_cells"];
@@ -53,17 +52,16 @@ fn a_persisted_cache_leaves_out_the_memos_a_restart_rebuilds_cheaply() {
     let held = all.pop().expect("a corpus");
     let ids: Vec<&str> = all.iter().map(|(id, _)| id.as_str()).collect();
     let mut warm = SectionEvidenceCache::new();
-    let catalogue = detect_sections_incremental_dated(
+    let catalogue = detect_fold(
         &mut warm,
         &[],
-        &all,
+        &DetectInput::new(&all, &sports).with_start_epochs(&starts),
         &ids,
-        &[],
-        &sports,
-        &starts,
         &config,
         &policy,
+        None,
     )
+    .unwrap()
     .catalogue;
     assert!(
         !catalogue.is_empty(),
@@ -112,29 +110,27 @@ fn a_persisted_cache_leaves_out_the_memos_a_restart_rebuilds_cheaply() {
 
     all.push(held);
     let new_id = [all.last().unwrap().0.as_str()];
-    let from_memory = detect_sections_incremental_dated(
+    let from_memory = detect_fold(
         &mut warm,
         &catalogue,
-        &all,
+        &DetectInput::new(&all, &sports).with_start_epochs(&starts),
         &new_id,
-        &[],
-        &sports,
-        &starts,
         &config,
         &policy,
+        None,
     )
+    .unwrap()
     .catalogue;
-    let from_decoded = detect_sections_incremental_dated(
+    let from_decoded = detect_fold(
         &mut restored,
         &catalogue,
-        &all,
+        &DetectInput::new(&all, &sports).with_start_epochs(&starts),
         &new_id,
-        &[],
-        &sports,
-        &starts,
         &config,
         &policy,
+        None,
     )
+    .unwrap()
     .catalogue;
     assert_eq!(
         catalogue_digest(&from_decoded),

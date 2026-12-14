@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use tracematch::{
     GpsPoint, SectionConfig, SectionEvidenceCache, SectionUpdatePolicy, Tunables,
-    sections::{detect_sections_dated, detect_sections_incremental_dated},
+    sections::{DetectInput, detect_batch, detect_fold},
 };
 
 const POOLED: &str = "All";
@@ -276,17 +276,16 @@ fn main() {
         let seed: Vec<&str> = tracks[..split].iter().map(|(id, _)| id.as_str()).collect();
         let policy = SectionUpdatePolicy::default();
         let build = Instant::now();
-        let mut result = detect_sections_incremental_dated(
+        let mut result = detect_fold(
             &mut cache,
             &[],
-            &tracks[..split],
+            &DetectInput::new(&tracks[..split], &sports).with_start_epochs(&starts),
             &seed,
-            &[],
-            &sports,
-            &starts,
             &config,
             &policy,
-        );
+            None,
+        )
+        .unwrap();
         println!(
             "cold fold over {} activities {} ms, {} sections",
             split,
@@ -305,17 +304,16 @@ fn main() {
             let new_id = [tracks[split + i].0.as_str()];
             let existing = result.catalogue.clone();
             let start = Instant::now();
-            result = detect_sections_incremental_dated(
+            result = detect_fold(
                 &mut cache,
                 &existing,
-                pool,
+                &DetectInput::new(pool, &sports).with_start_epochs(&starts),
                 &new_id,
-                &[],
-                &sports,
-                &starts,
                 &config,
                 &policy,
-            );
+                None,
+            )
+            .unwrap();
             let ms = start.elapsed().as_millis();
             times.push(ms);
             println!(
@@ -335,17 +333,16 @@ fn main() {
             let new_ids: Vec<&str> = tracks[split..].iter().map(|(id, _)| id.as_str()).collect();
             let existing = result.catalogue.clone();
             let start = Instant::now();
-            result = detect_sections_incremental_dated(
+            result = detect_fold(
                 &mut cache,
                 &existing,
-                &tracks,
+                &DetectInput::new(&tracks, &sports).with_start_epochs(&starts),
                 &new_ids,
-                &[],
-                &sports,
-                &starts,
                 &config,
                 &policy,
-            );
+                None,
+            )
+            .unwrap();
             println!("digest bulk {:016x}", catalogue_digest(&result.catalogue));
             println!(
                 "bulk fold of {} new over {} existing: {} ms, {} sections, peak rss {} MB",
@@ -374,8 +371,11 @@ fn main() {
 
     for run in 1..=repeat {
         let start = Instant::now();
-        let out =
-            detect_sections_dated(&tracks, &[], &sports, &starts, &config, &Tunables::DEFAULT);
+        let out = detect_batch(
+            &DetectInput::new(&tracks, &sports).with_start_epochs(&starts),
+            &config,
+            &Tunables::DEFAULT,
+        );
         let ms = start.elapsed().as_millis();
         println!(
             "run {} detect {} ms, {} sections, peak rss {} MB",

@@ -10,15 +10,13 @@ mod shapes;
 use std::collections::HashMap;
 use tracematch::geo_utils::haversine_distance;
 use tracematch::{
-    BoundaryReason, Detection, FrequentSection, GpsPoint, SectionConfig, Tunables,
-    detect_sections_dated, detect_sections_explained,
+    BoundaryReason, DetectInput, Detection, FrequentSection, GpsPoint, SectionConfig, Tunables,
+    detect_batch,
 };
 
 fn detect(tracks: &[(String, Vec<GpsPoint>)]) -> Detection {
-    detect_sections_explained(
-        tracks,
-        &[],
-        &shapes::pooled(tracks),
+    detect_batch(
+        &DetectInput::new(tracks, &shapes::pooled(tracks)),
         &SectionConfig::default(),
         &Tunables::DEFAULT,
     )
@@ -29,11 +27,8 @@ fn detect_dated(tracks: &[(String, Vec<GpsPoint>)], days: &[(&str, i64)]) -> Det
         .iter()
         .map(|&(id, day)| (id.to_string(), day * 86_400 + 8 * 3_600))
         .collect();
-    detect_sections_dated(
-        tracks,
-        &[],
-        &shapes::pooled(tracks),
-        &starts,
+    detect_batch(
+        &DetectInput::new(tracks, &shapes::pooled(tracks)).with_start_epochs(&starts),
         &SectionConfig::default(),
         &Tunables::DEFAULT,
     )

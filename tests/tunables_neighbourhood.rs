@@ -11,16 +11,15 @@ mod shapes;
 
 use std::collections::HashMap;
 use tracematch::geo_utils::haversine_distance;
-use tracematch::{FrequentSection, GpsPoint, SectionConfig, Tunables, detect_sections_tuned};
+use tracematch::{DetectInput, FrequentSection, GpsPoint, SectionConfig, Tunables, detect_batch};
 
 fn detect_with(tracks: &[(String, Vec<GpsPoint>)], tun: &Tunables) -> Vec<FrequentSection> {
-    detect_sections_tuned(
-        tracks,
-        &[],
-        &shapes::pooled(tracks),
+    detect_batch(
+        &DetectInput::new(tracks, &shapes::pooled(tracks)),
         &SectionConfig::default(),
         tun,
     )
+    .sections
 }
 
 /// One-step neighbours of the integer tunables that shape the pass

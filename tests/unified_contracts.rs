@@ -12,10 +12,9 @@ use std::collections::HashMap;
 use tracematch::geo_utils::haversine_distance;
 use tracematch::sections::GROUND_TOL_M;
 use tracematch::{
-    BoundaryReason, Direction, FrequentSection, GpsPoint, PreparedLine, SectionConfig,
-    SectionEvidenceCache, SectionPortion, SectionUpdatePolicy, Tunables, detect_sections,
-    detect_sections_dated, detect_sections_explained, detect_sections_incremental_dated,
-    shares_ground,
+    BoundaryReason, DetectInput, Direction, FrequentSection, GpsPoint, PreparedLine, SectionConfig,
+    SectionEvidenceCache, SectionPortion, SectionUpdatePolicy, Tunables, detect_batch, detect_fold,
+    detect_sections, shares_ground,
 };
 
 type Tracks = Vec<(String, Vec<GpsPoint>)>;
@@ -582,11 +581,8 @@ fn riders_whose_every_pass_folds_draw_a_stretch_they_share() {
         .iter()
         .map(|a| (a.id.clone(), a.start_date_unix))
         .collect();
-    let sections = detect_sections_dated(
-        &tracks,
-        &[],
-        &shapes::pooled(&tracks),
-        &epochs,
+    let sections = detect_batch(
+        &DetectInput::new(&tracks, &shapes::pooled(&tracks)).with_start_epochs(&epochs),
         &config(),
         &Tunables::DEFAULT,
     )
@@ -964,15 +960,12 @@ fn one_trip_ground_is_not_a_section() {
     // habit. The evidence is identical; only the calendar differs.
     // Expected behaviour: a trip's files chain into one occasion and
     // one occasion is not repetition; the habit is.
-    use tracematch::{Tunables, detect_sections_dated};
+    use tracematch::{DetectInput, Tunables, detect_batch};
     let tracks = shapes::plain_corridor(2);
     let detect_at = |epochs: &[(&str, i64)]| {
         let map: HashMap<String, i64> = epochs.iter().map(|&(id, e)| (id.to_string(), e)).collect();
-        detect_sections_dated(
-            &tracks,
-            &[],
-            &shapes::pooled(&tracks),
-            &map,
+        detect_batch(
+            &DetectInput::new(&tracks, &shapes::pooled(&tracks)).with_start_epochs(&map),
             &config(),
             &Tunables::DEFAULT,
         )
@@ -1002,17 +995,14 @@ fn a_daily_habit_is_repetition_but_one_stay_is_not() {
     // holiday's jogging loop, one visit to a place, however many
     // recordings the stay produced. Day gaps cannot draw this line
     // (trip days and commute days are both ~24 h apart); the span can.
-    use tracematch::{Tunables, detect_sections_dated};
+    use tracematch::{DetectInput, Tunables, detect_batch};
     const DAY: i64 = 86_400;
     let habit = shapes::plain_corridor(10);
     let map: HashMap<String, i64> = (0..10)
         .map(|i| (format!("cor_{}", i), i as i64 * DAY))
         .collect();
-    let out = detect_sections_dated(
-        &habit,
-        &[],
-        &shapes::pooled(&habit),
-        &map,
+    let out = detect_batch(
+        &DetectInput::new(&habit, &shapes::pooled(&habit)).with_start_epochs(&map),
         &config(),
         &Tunables::DEFAULT,
     )
@@ -1024,11 +1014,8 @@ fn a_daily_habit_is_repetition_but_one_stay_is_not() {
     let map: HashMap<String, i64> = (0..6)
         .map(|i| (format!("cor_{}", i), i as i64 * DAY))
         .collect();
-    let out = detect_sections_dated(
-        &stay,
-        &[],
-        &shapes::pooled(&stay),
-        &map,
+    let out = detect_batch(
+        &DetectInput::new(&stay, &shapes::pooled(&stay)).with_start_epochs(&map),
         &config(),
         &Tunables::DEFAULT,
     )
@@ -1045,7 +1032,7 @@ fn a_trip_plus_a_later_return_clears_the_floor() {
     // Three recordings: two on consecutive days (one trip), a third a
     // fortnight later. The trip collapses to one occasion; the return
     // makes two, the ground was genuinely returned to.
-    use tracematch::{Tunables, detect_sections_dated};
+    use tracematch::{DetectInput, Tunables, detect_batch};
     let tracks = shapes::plain_corridor(3);
     const DAY: i64 = 86_400;
     let map: HashMap<String, i64> = [
@@ -1054,11 +1041,8 @@ fn a_trip_plus_a_later_return_clears_the_floor() {
         ("cor_2".to_string(), 14 * DAY),
     ]
     .into();
-    let out = detect_sections_dated(
-        &tracks,
-        &[],
-        &shapes::pooled(&tracks),
-        &map,
+    let out = detect_batch(
+        &DetectInput::new(&tracks, &shapes::pooled(&tracks)).with_start_epochs(&map),
         &config(),
         &Tunables::DEFAULT,
     )
@@ -1254,10 +1238,8 @@ fn a_path_beside_a_drawn_street_run_by_enough_riders_is_named() {
     // Expected behaviour: the street is the one line drawn, and a
     // record with no section names the path and the seven who ran it.
     let tracks = street_with_detour(14, 7, 55.0);
-    let out = detect_sections_explained(
-        &tracks,
-        &[],
-        &shapes::pooled(&tracks),
+    let out = detect_batch(
+        &DetectInput::new(&tracks, &shapes::pooled(&tracks)),
         &config(),
         &Tunables::DEFAULT,
     );
@@ -1290,13 +1272,11 @@ fn boundaries_explain_the_cuts() {
     // Every surviving cut carries its mechanism and numbers as data.
     // The oval entrance is a usage change; the Y junction is a fork
     // with a worthy branch; a boundary-free corridor emits nothing.
-    use tracematch::{BoundaryReason, Tunables, detect_sections_explained};
+    use tracematch::{BoundaryReason, DetectInput, Tunables, detect_batch};
 
     let tracks = shapes::oval_stem(6);
-    let out = detect_sections_explained(
-        &tracks,
-        &[],
-        &shapes::pooled(&tracks),
+    let out = detect_batch(
+        &DetectInput::new(&tracks, &shapes::pooled(&tracks)),
         &config(),
         &Tunables::DEFAULT,
     );
@@ -1313,10 +1293,8 @@ fn boundaries_explain_the_cuts() {
     );
 
     let tracks = shapes::fork_y(8);
-    let out = detect_sections_explained(
-        &tracks,
-        &[],
-        &shapes::pooled(&tracks),
+    let out = detect_batch(
+        &DetectInput::new(&tracks, &shapes::pooled(&tracks)),
         &config(),
         &Tunables::DEFAULT,
     );
@@ -1334,10 +1312,8 @@ fn boundaries_explain_the_cuts() {
     );
 
     let tracks = shapes::persona_commuter();
-    let out = detect_sections_explained(
-        &tracks,
-        &[],
-        &shapes::pooled(&tracks),
+    let out = detect_batch(
+        &DetectInput::new(&tracks, &shapes::pooled(&tracks)),
         &config(),
         &Tunables::DEFAULT,
     );
@@ -1358,7 +1334,7 @@ fn a_fork_names_the_activities_its_branch_collected() {
     // The fold reports the same sets as the batch: attribution is a
     // property of the ground, not of arrival order.
     use tracematch::{
-        BoundaryReason, BoundaryRecord, Tunables, detect_sections_explained,
+        BoundaryReason, BoundaryRecord, DetectInput, Tunables, detect_batch,
         detect_sections_incremental,
     };
     let tracks = shapes::fork_y(8);
@@ -1390,7 +1366,11 @@ fn a_fork_names_the_activities_its_branch_collected() {
         sets
     };
 
-    let batch = detect_sections_explained(&tracks, &[], &pooled, &config(), &Tunables::DEFAULT);
+    let batch = detect_batch(
+        &DetectInput::new(&tracks, &pooled),
+        &config(),
+        &Tunables::DEFAULT,
+    );
     let sets = fork_sets(&batch.boundaries);
     assert!(!sets.is_empty(), "no fork record at the junction");
     let parity = |id: &str| id.trim_start_matches("fork_").parse::<usize>().unwrap() % 2;
@@ -1480,7 +1460,7 @@ fn cuts_at<'a>(
 /// same ground the batch's do.
 #[test]
 fn a_cut_names_the_sections_on_its_two_sides() {
-    use tracematch::detect_sections_incremental_cached_with_policy;
+    use tracematch::{DetectInput, detect_fold};
     let fork = shapes::fork_y(8);
     let junction = shapes::to_gps(0.0, 1000.0);
     let ends_at_junction = |s: &FrequentSection| {
@@ -1519,7 +1499,11 @@ fn a_cut_names_the_sections_on_its_two_sides() {
         };
 
     let pooled = shapes::pooled(&fork);
-    let batch = detect_sections_explained(&fork, &[], &pooled, &config(), &Tunables::DEFAULT);
+    let batch = detect_batch(
+        &DetectInput::new(&fork, &pooled),
+        &config(),
+        &Tunables::DEFAULT,
+    );
     check(&batch.sections, &batch.boundaries, "batch");
 
     let corridor = shapes::translate_deg(shapes::plain_corridor(6), -0.5, -0.5);
@@ -1529,28 +1513,28 @@ fn a_cut_names_the_sections_on_its_two_sides() {
     let policy = SectionUpdatePolicy::default();
     let mut cache = SectionEvidenceCache::default();
     let corridor_ids: Vec<&str> = corridor.iter().map(|(id, _)| id.as_str()).collect();
-    let first = detect_sections_incremental_cached_with_policy(
+    let first = detect_fold(
         &mut cache,
         &[],
-        &pool[..corridor.len()],
+        &DetectInput::new(&pool[..corridor.len()], &pooled),
         &corridor_ids,
-        &[],
-        &pooled,
         &config(),
         &policy,
-    );
+        None,
+    )
+    .unwrap();
     assert!(!first.catalogue.is_empty(), "the corridor is a section");
     let fork_ids: Vec<&str> = fork.iter().map(|(id, _)| id.as_str()).collect();
-    let fold = detect_sections_incremental_cached_with_policy(
+    let fold = detect_fold(
         &mut cache,
         &first.catalogue,
-        &pool,
+        &DetectInput::new(&pool, &pooled),
         &fork_ids,
-        &[],
-        &pooled,
         &config(),
         &policy,
-    );
+        None,
+    )
+    .unwrap();
     check(&fold.catalogue, &fold.boundaries, "fold");
 }
 
@@ -1679,13 +1663,11 @@ fn one_off_tail_is_cut_where_its_own_support_ends() {
     // hot. Support must bind everywhere, not just in total: the deep
     // tail is one outing's private ground, cut with a low-support
     // record, while the corridor keeps all five contributors.
-    use tracematch::{BoundaryReason, Tunables, detect_sections_explained};
+    use tracematch::{BoundaryReason, DetectInput, Tunables, detect_batch};
 
     let tracks = shapes::welded_tail();
-    let out = detect_sections_explained(
-        &tracks,
-        &[],
-        &shapes::pooled(&tracks),
+    let out = detect_batch(
+        &DetectInput::new(&tracks, &shapes::pooled(&tracks)),
         &config(),
         &Tunables::DEFAULT,
     );
@@ -2302,35 +2284,37 @@ fn pooled_fold_agrees_with_the_pooled_batch() {
     let ids: Vec<&str> = tracks.iter().map(|(id, _)| id.as_str()).collect();
     let starts = HashMap::new();
 
-    let batch = detect_sections_dated(&tracks, &[], &sports, &starts, &config, &Tunables::DEFAULT);
+    let batch = detect_batch(
+        &DetectInput::new(&tracks, &sports).with_start_epochs(&starts),
+        &config,
+        &Tunables::DEFAULT,
+    );
     let mut cache = SectionEvidenceCache::default();
-    let cold = detect_sections_incremental_dated(
+    let cold = detect_fold(
         &mut cache,
         &[],
-        &tracks,
+        &DetectInput::new(&tracks, &sports).with_start_epochs(&starts),
         &ids,
-        &[],
-        &sports,
-        &starts,
         &config,
         &SectionUpdatePolicy::default(),
-    );
+        None,
+    )
+    .unwrap();
     assert_same_ground(&batch.sections, &cold.catalogue, "cold fold against batch");
 
     let mut reversed = cold.catalogue.clone();
     reversed.reverse();
     for (order, existing) in [("as cut", &cold.catalogue), ("reversed", &reversed)] {
-        let warm = detect_sections_incremental_dated(
+        let warm = detect_fold(
             &mut cache.clone(),
             existing,
-            &tracks,
+            &DetectInput::new(&tracks, &sports).with_start_epochs(&starts),
             &[],
-            &[],
-            &sports,
-            &starts,
             &config,
             &SectionUpdatePolicy::default(),
-        );
+            None,
+        )
+        .unwrap();
         assert_same_ground(
             &batch.sections,
             &warm.catalogue,
@@ -2343,6 +2327,61 @@ fn pooled_fold_agrees_with_the_pooled_batch() {
             warm.dissolved.len()
         );
     }
+}
+
+/// Scenario: a track folded into a cluster is later missing from the pool
+/// (unreadable, or its elevation reopened), then a new track routes into
+/// the same cluster.
+/// Expected behaviour: the fold returns, and no section lists the missing
+/// track.
+#[test]
+fn a_fold_drops_a_cached_member_the_pool_no_longer_holds() {
+    let tracks = shapes::plain_corridor(4);
+    let config = SectionConfig {
+        pool_sports: true,
+        ..config()
+    };
+    let starts = HashMap::new();
+    let policy = SectionUpdatePolicy::default();
+    let sports: HashMap<String, String> = tracks
+        .iter()
+        .map(|(id, _)| (id.clone(), "Run".to_string()))
+        .collect();
+
+    let first: Vec<(String, Vec<GpsPoint>)> = tracks[..3].to_vec();
+    let first_ids: Vec<&str> = first.iter().map(|(id, _)| id.as_str()).collect();
+    let mut cache = SectionEvidenceCache::default();
+    let cold = detect_fold(
+        &mut cache,
+        &[],
+        &DetectInput::new(&first, &sports).with_start_epochs(&starts),
+        &first_ids,
+        &config,
+        &policy,
+        None,
+    )
+    .unwrap();
+    assert!(!cold.catalogue.is_empty(), "three runs cut no section");
+
+    let gone = first[1].0.clone();
+    let pool: Vec<(String, Vec<GpsPoint>)> =
+        vec![tracks[0].clone(), tracks[2].clone(), tracks[3].clone()];
+    let warm = detect_fold(
+        &mut cache,
+        &cold.catalogue,
+        &DetectInput::new(&pool, &sports).with_start_epochs(&starts),
+        &[tracks[3].0.as_str()],
+        &config,
+        &policy,
+        None,
+    )
+    .unwrap();
+    assert!(
+        warm.catalogue
+            .iter()
+            .all(|s| !s.activity_ids.contains(&gone)),
+        "a section still lists the track the pool dropped"
+    );
 }
 
 /// Scenario: a corridor cut from three runs, then folded over with three
@@ -2368,17 +2407,16 @@ fn a_pooled_fold_labels_sport_the_way_the_batch_does() {
     let run_ids: Vec<&str> = runs.iter().map(|(id, _)| id.as_str()).collect();
 
     let mut cache = SectionEvidenceCache::default();
-    let cold = detect_sections_incremental_dated(
+    let cold = detect_fold(
         &mut cache,
         &[],
-        &runs,
+        &DetectInput::new(&runs, &sports).with_start_epochs(&starts),
         &run_ids,
-        &[],
-        &sports,
-        &starts,
         &config,
         &policy,
-    );
+        None,
+    )
+    .unwrap();
     assert!(!cold.catalogue.is_empty(), "three runs cut no section");
     assert!(
         cold.catalogue.iter().all(|s| s.sport_type == "Run"),
@@ -2389,17 +2427,16 @@ fn a_pooled_fold_labels_sport_the_way_the_batch_does() {
         sports.insert(id.clone(), "Ride".to_string());
     }
     let ride_ids: Vec<&str> = tracks[3..].iter().map(|(id, _)| id.as_str()).collect();
-    let warm = detect_sections_incremental_dated(
+    let warm = detect_fold(
         &mut cache,
         &cold.catalogue,
-        &tracks,
+        &DetectInput::new(&tracks, &sports).with_start_epochs(&starts),
         &ride_ids,
-        &[],
-        &sports,
-        &starts,
         &config,
         &policy,
-    );
+        None,
+    )
+    .unwrap();
 
     let on_prior_ground: Vec<&FrequentSection> = warm
         .catalogue
@@ -2422,7 +2459,11 @@ fn a_pooled_fold_labels_sport_the_way_the_batch_does() {
         "no ride joined the corridor, so the label was never at risk"
     );
 
-    let batch = detect_sections_dated(&tracks, &[], &sports, &starts, &config, &Tunables::DEFAULT);
+    let batch = detect_batch(
+        &DetectInput::new(&tracks, &sports).with_start_epochs(&starts),
+        &config,
+        &Tunables::DEFAULT,
+    );
     assert!(
         batch.sections.iter().any(|b| b.sport_type == "Ride"),
         "the rides never outnumbered the runs, so the equality below is vacuous"
@@ -2574,10 +2615,8 @@ fn an_existing_member_gains_newly_found_laps() {
 #[test]
 fn a_start_shared_by_a_significant_share_keeps_the_boundary() {
     let tracks = shapes::late_starters(9, 3);
-    let out = detect_sections_explained(
-        &tracks,
-        &[],
-        &shapes::pooled(&tracks),
+    let out = detect_batch(
+        &DetectInput::new(&tracks, &shapes::pooled(&tracks)),
         &config(),
         &Tunables::DEFAULT,
     );
@@ -2632,10 +2671,8 @@ fn a_start_shared_by_a_significant_share_keeps_the_boundary() {
 #[test]
 fn a_lone_start_is_attrition_and_the_corridor_stays_whole() {
     let tracks = shapes::late_starters(9, 1);
-    let out = detect_sections_explained(
-        &tracks,
-        &[],
-        &shapes::pooled(&tracks),
+    let out = detect_batch(
+        &DetectInput::new(&tracks, &shapes::pooled(&tracks)),
         &config(),
         &Tunables::DEFAULT,
     );
@@ -2653,10 +2690,8 @@ fn a_lone_start_is_attrition_and_the_corridor_stays_whole() {
 #[test]
 fn a_cliff_is_recorded_as_a_cliff_not_a_terminus() {
     let tracks = shapes::cliff_tail(10, 4);
-    let out = detect_sections_explained(
-        &tracks,
-        &[],
-        &shapes::pooled(&tracks),
+    let out = detect_batch(
+        &DetectInput::new(&tracks, &shapes::pooled(&tracks)),
         &config(),
         &Tunables::DEFAULT,
     );

@@ -9,8 +9,8 @@ use std::ops::ControlFlow;
 
 use tracematch::scenarios::{LifecycleConfig, LifecycleCorpus};
 use tracematch::{
-    FoldStopped, GpsPoint, SectionConfig, SectionEvidenceCache, SectionUpdatePolicy,
-    detect_sections_incremental_observed,
+    DetectInput, FoldStopped, GpsPoint, SectionConfig, SectionEvidenceCache, SectionUpdatePolicy,
+    detect_fold,
 };
 
 type Tracks = Vec<(String, Vec<GpsPoint>)>;
@@ -69,17 +69,14 @@ fn a_fold_resumed_from_a_checkpoint_cuts_only_what_is_left() {
         .collect();
     let base_ids: Vec<&str> = base.iter().map(|(id, _)| id.as_str()).collect();
     let mut cache = SectionEvidenceCache::new();
-    let existing = detect_sections_incremental_observed(
+    let existing = detect_fold(
         &mut cache,
         &[],
-        &base,
+        &DetectInput::new(&base, &sports).with_start_epochs(&starts),
         &base_ids,
-        &[],
-        &sports,
-        &starts,
         &config,
         &policy,
-        &mut |_, _, _| ControlFlow::Continue(()),
+        Some(&mut |_, _, _| ControlFlow::Continue(())),
     )
     .unwrap()
     .catalogue;
@@ -90,23 +87,20 @@ fn a_fold_resumed_from_a_checkpoint_cuts_only_what_is_left() {
     let new_ids: Vec<&str> = held.iter().map(|&i| tracks[i].0.as_str()).collect();
     let mut checkpoint: Option<SectionEvidenceCache> = None;
     let mut seen_total = 0;
-    let full = detect_sections_incremental_observed(
+    let full = detect_fold(
         &mut cache,
         &existing,
-        &tracks,
+        &DetectInput::new(&tracks, &sports).with_start_epochs(&starts),
         &new_ids,
-        &[],
-        &sports,
-        &starts,
         &config,
         &policy,
-        &mut |done, total, cache| {
+        Some(&mut |done, total, cache| {
             seen_total = total;
             if done == 1 {
                 checkpoint = Some(cache.checkpoint());
             }
             ControlFlow::Continue(())
-        },
+        }),
     )
     .unwrap()
     .catalogue;
@@ -125,20 +119,17 @@ fn a_fold_resumed_from_a_checkpoint_cuts_only_what_is_left() {
     // Resume: no new activities, only the dirty clusters are cut.
     let mut resumed = checkpoint;
     let mut cuts = Vec::new();
-    let again = detect_sections_incremental_observed(
+    let again = detect_fold(
         &mut resumed,
         &existing,
-        &tracks,
+        &DetectInput::new(&tracks, &sports).with_start_epochs(&starts),
         &[],
-        &[],
-        &sports,
-        &starts,
         &config,
         &policy,
-        &mut |done, total, _| {
+        Some(&mut |done, total, _| {
             cuts.push((done, total));
             ControlFlow::Continue(())
-        },
+        }),
     )
     .unwrap()
     .catalogue;
@@ -184,17 +175,14 @@ fn grown_library() -> (
         .collect();
     let base_ids: Vec<&str> = base.iter().map(|(id, _)| id.as_str()).collect();
     let mut cache = SectionEvidenceCache::new();
-    let existing = detect_sections_incremental_observed(
+    let existing = detect_fold(
         &mut cache,
         &[],
-        &base,
+        &DetectInput::new(&base, &sports),
         &base_ids,
-        &[],
-        &sports,
-        &HashMap::new(),
         &config,
         &policy,
-        &mut |_, _, _| ControlFlow::Continue(()),
+        Some(&mut |_, _, _| ControlFlow::Continue(())),
     )
     .unwrap()
     .catalogue;
@@ -206,22 +194,19 @@ fn the_resolve_reads_only_the_clusters_a_fold_recomputed() {
     let (tracks, sports, existing, mut cache, new_ids) = grown_library();
     let new: Vec<&str> = new_ids.iter().map(String::as_str).collect();
     let mut pending_at_resolve: Vec<String> = Vec::new();
-    detect_sections_incremental_observed(
+    detect_fold(
         &mut cache,
         &existing,
-        &tracks,
+        &DetectInput::new(&tracks, &sports),
         &new,
-        &[],
-        &sports,
-        &HashMap::new(),
         &SectionConfig::default(),
         &SectionUpdatePolicy::default(),
-        &mut |done, total, cache| {
+        Some(&mut |done, total, cache| {
             if done == total {
                 pending_at_resolve = cache.resolve_pending_members();
             }
             ControlFlow::Continue(())
-        },
+        }),
     )
     .unwrap();
     assert!(
@@ -241,22 +226,19 @@ fn a_resumed_fold_still_reads_the_clusters_cut_before_the_checkpoint() {
     let (tracks, sports, existing, mut cache, new_ids) = grown_library();
     let new: Vec<&str> = new_ids.iter().map(String::as_str).collect();
     let mut checkpoint: Option<SectionEvidenceCache> = None;
-    detect_sections_incremental_observed(
+    detect_fold(
         &mut cache,
         &existing,
-        &tracks,
+        &DetectInput::new(&tracks, &sports),
         &new,
-        &[],
-        &sports,
-        &HashMap::new(),
         &SectionConfig::default(),
         &SectionUpdatePolicy::default(),
-        &mut |done, _, cache| {
+        Some(&mut |done, _, cache| {
             if done == 1 {
                 checkpoint = Some(cache.checkpoint());
             }
             ControlFlow::Continue(())
-        },
+        }),
     )
     .unwrap();
     let mut resumed = checkpoint.expect("the observer saw the first cluster");
@@ -274,22 +256,19 @@ fn a_resumed_fold_still_reads_the_clusters_cut_before_the_checkpoint() {
     );
 
     let mut pending_at_resolve: Vec<String> = Vec::new();
-    detect_sections_incremental_observed(
+    detect_fold(
         &mut resumed,
         &existing,
-        &tracks,
+        &DetectInput::new(&tracks, &sports),
         &[],
-        &[],
-        &sports,
-        &HashMap::new(),
         &SectionConfig::default(),
         &SectionUpdatePolicy::default(),
-        &mut |done, total, cache| {
+        Some(&mut |done, total, cache| {
             if done == total {
                 pending_at_resolve = cache.resolve_pending_members();
             }
             ControlFlow::Continue(())
-        },
+        }),
     )
     .unwrap();
     assert!(pending_at_resolve.iter().any(|id| id.starts_with("c0_")));
@@ -307,36 +286,30 @@ fn a_fold_stopped_after_one_cluster_resumes_to_the_uninterrupted_catalogue() {
     let starts = HashMap::new();
 
     let mut uninterrupted_cache = cache.clone();
-    let full = detect_sections_incremental_observed(
+    let full = detect_fold(
         &mut uninterrupted_cache,
         &existing,
-        &tracks,
+        &DetectInput::new(&tracks, &sports).with_start_epochs(&starts),
         &new,
-        &[],
-        &sports,
-        &starts,
         &config,
         &policy,
-        &mut |_, _, _| ControlFlow::Continue(()),
+        Some(&mut |_, _, _| ControlFlow::Continue(())),
     )
     .expect("a fold that never breaks completes");
 
     let mut stopped_cache = cache;
     let mut calls = 0;
-    let stopped = detect_sections_incremental_observed(
+    let stopped = detect_fold(
         &mut stopped_cache,
         &existing,
-        &tracks,
+        &DetectInput::new(&tracks, &sports).with_start_epochs(&starts),
         &new,
-        &[],
-        &sports,
-        &starts,
         &config,
         &policy,
-        &mut |_, _, _| {
+        Some(&mut |_, _, _| {
             calls += 1;
             ControlFlow::Break(())
-        },
+        }),
     );
     assert!(
         matches!(stopped, Err(FoldStopped { done: 1, total: 2 })),
@@ -351,20 +324,17 @@ fn a_fold_stopped_after_one_cluster_resumes_to_the_uninterrupted_catalogue() {
     );
 
     let mut cuts = Vec::new();
-    let resumed = detect_sections_incremental_observed(
+    let resumed = detect_fold(
         &mut stopped_cache,
         &existing,
-        &tracks,
+        &DetectInput::new(&tracks, &sports).with_start_epochs(&starts),
         &[],
-        &[],
-        &sports,
-        &starts,
         &config,
         &policy,
-        &mut |done, total, _| {
+        Some(&mut |done, total, _| {
             cuts.push((done, total));
             ControlFlow::Continue(())
-        },
+        }),
     )
     .expect("the resumed fold completes");
     assert_eq!(cuts, vec![(1, 1)], "only the cluster left is recomputed");

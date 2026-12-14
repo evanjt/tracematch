@@ -22,8 +22,8 @@ use std::time::Duration;
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use tracematch::scenarios::{LifecycleConfig, LifecycleCorpus};
 use tracematch::{
-    FrequentSection, GpsPoint, SectionConfig, SectionEvidenceCache, SectionUpdatePolicy,
-    detect_sections, detect_sections_incremental_cached_with_policy,
+    DetectInput, FrequentSection, GpsPoint, SectionConfig, SectionEvidenceCache,
+    SectionUpdatePolicy, detect_fold, detect_sections,
 };
 
 type Tracks = Vec<(String, Vec<GpsPoint>)>;
@@ -72,16 +72,16 @@ fn fold(
     sports: &HashMap<String, String>,
     cfg: &SectionConfig,
 ) -> Vec<FrequentSection> {
-    detect_sections_incremental_cached_with_policy(
+    detect_fold(
         cache,
         existing,
-        pool,
+        &DetectInput::new(pool, sports),
         new_ids,
-        &[],
-        sports,
         cfg,
         &SectionUpdatePolicy::default(),
+        None,
     )
+    .unwrap()
     .catalogue
 }
 

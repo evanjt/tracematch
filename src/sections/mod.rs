@@ -16,7 +16,6 @@ mod identity;
 pub mod interestingness;
 mod medoid;
 mod naming;
-mod overlap;
 mod portions;
 mod rtree;
 mod traces;
@@ -36,9 +35,8 @@ pub use interestingness::{
     rank_features, score_features,
 };
 pub(crate) use medoid::{
-    MedoidCtx, MedoidFresh, MedoidMemo, compute_stability, select_medoid_with,
+    MedoidCtx, MedoidFresh, MedoidMemo, Pass, compute_stability, select_medoid_with,
 };
-pub use overlap::{FullTrackOverlap, OverlapCluster};
 pub(crate) use portions::compute_activity_portions;
 pub use portions::{
     PreparedLine, find_all_track_portions, find_all_track_portions_with_gap, line_match_cell_m,
@@ -72,14 +70,12 @@ pub use naming::{
 #[doc(hidden)]
 pub use unified::FoldWork;
 pub use unified::{
-    BoundaryReason, BoundaryRecord, CLUSTER_GAP_M, ClusterFootprint, Detection, FoldStopped,
-    IncrementalResult, POOLED_SPORT, SectionEvidenceCache, SectionGeometryChange,
+    BoundaryReason, BoundaryRecord, CLUSTER_GAP_M, ClusterFootprint, DetectInput, Detection,
+    FoldStopped, IncrementalResult, POOLED_SPORT, SectionEvidenceCache, SectionGeometryChange,
     SectionMergedAway, SectionUpdatePolicy, Tunables, bbox_of, clamped_divergence,
-    cluster_cell_size, clusters_touched_by, confirmed_lift_spans_tuned, detect_sections,
-    detect_sections_dated, detect_sections_explained, detect_sections_incremental,
-    detect_sections_incremental_cached_with_policy, detect_sections_incremental_dated,
-    detect_sections_incremental_observed, detect_sections_tuned, lift_spans, lift_spans_tuned,
-    pool_for_fold, required_visits_for_length, same_traffic_share, self_pass_penalty,
+    cluster_cell_size, clusters_touched_by, confirmed_lift_spans_tuned, detect_batch, detect_fold,
+    detect_sections, detect_sections_incremental, lift_spans, lift_spans_tuned, pool_for_fold,
+    required_visits_for_length, same_traffic_share, self_pass_penalty,
 };
 
 /// Scale name for multi-scale section detection
@@ -116,7 +112,7 @@ impl std::fmt::Display for ScaleName {
 }
 
 impl std::str::FromStr for ScaleName {
-    type Err = ();
+    type Err = std::convert::Infallible;
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "short" => Ok(ScaleName::Short),
@@ -332,25 +328,23 @@ pub fn dominant_sport(activity_ids: &[String], sport_types: &HashMap<String, Str
         .unwrap_or_else(|| UNKNOWN_SPORT.to_string())
 }
 
-/// Turn one overlap cluster into a section, picking the medoid through a memo (see
-/// [`MedoidMemo`]), the pair scores it computed left in `fresh`.
+/// Turn one cluster's passes into a section, picking the medoid through a memo (see
+/// [`MedoidMemo`]), the pair scores it computed left in `fresh`. The id is left
+/// blank and the scale unset, for the caller to name.
 /// `count_portions` false leaves `activity_portions` empty and
 /// `visit_count` at the outing count, for a caller that replaces both.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn process_cluster_with(
-    idx: usize,
-    cluster: OverlapCluster,
+    passes: &[Pass<'_>],
     sport_type: &str,
     track_map: &HashMap<&str, &[GpsPoint]>,
     config: &SectionConfig,
-    scale_name: Option<ScaleName>,
     medoid: Option<MedoidCtx<'_>>,
     fresh: &mut MedoidFresh,
     count_portions: bool,
 ) -> Option<FrequentSection> {
     // Select medoid - an ACTUAL GPS trace (resolved from track_map via index ranges)
     let (representative_id, representative_polyline) =
-        select_medoid_with(&cluster, track_map, medoid, fresh);
+        select_medoid_with(passes, track_map, medoid, fresh);
 
     if representative_polyline.is_empty() {
         return None;
@@ -382,8 +376,9 @@ pub(crate) fn process_cluster_with(
     // perfect observation. Sorted, since the measurement reads the passes in
     // order and `HashSet` iteration is randomised.
     let activity_id_vec: Vec<String> = {
-        let mut v: Vec<String> = cluster.activity_ids.iter().cloned().collect();
+        let mut v: Vec<String> = passes.iter().map(|&(id, _, _)| id.to_string()).collect();
         v.sort();
+        v.dedup();
         v
     };
     let reference_points: HashSet<(u64, u64)> = representative_polyline
@@ -408,8 +403,7 @@ pub(crate) fn process_cluster_with(
         config.proximity_threshold,
     );
 
-    // Count activity_ids before moving
-    let activity_count = cluster.activity_ids.len();
+    let activity_count = activity_id_vec.len();
 
     // A visit is a pass over the ground, not an outing. `activity_portions`
     // holds every traversal and is what the junction table stores. Support
@@ -436,7 +430,7 @@ pub(crate) fn process_cluster_with(
     };
 
     Some(FrequentSection {
-        id: format!("sec_{}_{}", sport_type.to_lowercase(), idx),
+        id: String::new(),
         name: None,
         sport_type: sport_type.to_string(),
         polyline: representative_polyline,
@@ -448,11 +442,7 @@ pub(crate) fn process_cluster_with(
         // users travel both, so the other bank of a river stays its own
         // corridor. Traversals of the line live in `activity_portions` and
         // are a wider set.
-        activity_ids: {
-            let mut ids: Vec<String> = cluster.activity_ids.into_iter().collect();
-            ids.sort();
-            ids
-        },
+        activity_ids: activity_id_vec,
         activity_portions,
         visit_count,
         distance_meters,
@@ -462,7 +452,7 @@ pub(crate) fn process_cluster_with(
         observation_count: agreement.observation_count,
         average_spread: agreement.average_spread,
         point_density: agreement.point_density,
-        scale: scale_name,
+        scale: None,
         is_user_defined: false,
         stability,
         elevation_gain_m: None,
@@ -598,20 +588,16 @@ mod process_cluster_tests {
     use super::*;
 
     fn process_cluster(
-        idx: usize,
-        cluster: OverlapCluster,
+        passes: &[Pass<'_>],
         sport_type: &str,
         track_map: &HashMap<&str, &[GpsPoint]>,
         config: &SectionConfig,
-        scale_name: Option<ScaleName>,
     ) -> Option<FrequentSection> {
         process_cluster_with(
-            idx,
-            cluster,
+            passes,
             sport_type,
             track_map,
             config,
-            scale_name,
             None,
             &mut MedoidFresh::default(),
             true,
@@ -645,31 +631,14 @@ mod process_cluster_tests {
         .collect();
 
         let full = (0, middle.len());
-        let cluster = OverlapCluster {
-            overlaps: ["north", "south"]
-                .iter()
-                .map(|other| FullTrackOverlap {
-                    activity_a: "middle".to_string(),
-                    activity_b: other.to_string(),
-                    range_a: full,
-                    range_b: full,
-                })
-                .collect(),
-            activity_ids: ["middle", "north", "south"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<HashSet<_>>(),
-        };
+        let passes = [
+            ("middle", full.0, full.1),
+            ("north", full.0, full.1),
+            ("south", full.0, full.1),
+        ];
 
-        let section = process_cluster(
-            0,
-            cluster,
-            "Ride",
-            &track_map,
-            &SectionConfig::default(),
-            None,
-        )
-        .expect("the cluster yields a section");
+        let section = process_cluster(&passes, "Ride", &track_map, &SectionConfig::default())
+            .expect("the cluster yields a section");
 
         assert_eq!(section.representative_activity_id, "middle");
         assert!(
@@ -694,16 +663,9 @@ mod process_cluster_tests {
             .collect()
     }
 
-    fn run(cluster: OverlapCluster, track_map: &HashMap<&str, &[GpsPoint]>) -> FrequentSection {
-        process_cluster(
-            0,
-            cluster,
-            "Ride",
-            track_map,
-            &SectionConfig::default(),
-            None,
-        )
-        .expect("the cluster yields a section")
+    fn run(passes: &[Pass<'_>], track_map: &HashMap<&str, &[GpsPoint]>) -> FrequentSection {
+        process_cluster(passes, "Ride", track_map, &SectionConfig::default())
+            .expect("the cluster yields a section")
     }
 
     /// Scenario: one activity laps the same ground three times, 40 m north,
@@ -724,20 +686,13 @@ mod process_cluster_tests {
             [("laps", track.as_slice())].into_iter().collect();
 
         let lap = |n: usize| (2 * n * lap_len, 2 * n * lap_len + lap_len);
-        let cluster = OverlapCluster {
-            overlaps: [1, 2]
-                .iter()
-                .map(|&n| FullTrackOverlap {
-                    activity_a: "laps".to_string(),
-                    activity_b: "laps".to_string(),
-                    range_a: lap(0),
-                    range_b: lap(n),
-                })
-                .collect(),
-            activity_ids: ["laps".to_string()].into_iter().collect(),
-        };
+        let passes = [
+            ("laps", lap(0).0, lap(0).1),
+            ("laps", lap(1).0, lap(1).1),
+            ("laps", lap(2).0, lap(2).1),
+        ];
 
-        let section = run(cluster, &track_map);
+        let section = run(&passes, &track_map);
 
         assert!(
             section.polyline == line(0.0),
@@ -772,48 +727,16 @@ mod process_cluster_tests {
         .into_iter()
         .collect();
 
-        let full = (0, lap_len);
-        let overlaps = vec![
-            FullTrackOverlap {
-                activity_a: "anchor".to_string(),
-                activity_b: "two_pass".to_string(),
-                range_a: full,
-                range_b: (0, lap_len),
-            },
-            FullTrackOverlap {
-                activity_a: "anchor".to_string(),
-                activity_b: "two_pass".to_string(),
-                range_a: full,
-                range_b: (2 * lap_len, 3 * lap_len),
-            },
-            FullTrackOverlap {
-                activity_a: "anchor".to_string(),
-                activity_b: "third".to_string(),
-                range_a: full,
-                range_b: full,
-            },
+        let passes = [
+            ("anchor", 0, lap_len),
+            ("two_pass", 0, lap_len),
+            ("two_pass", 2 * lap_len, 3 * lap_len),
+            ("third", 0, lap_len),
         ];
-        let ids: HashSet<String> = ["anchor", "third", "two_pass"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-
-        let forward = run(
-            OverlapCluster {
-                overlaps: overlaps.clone(),
-                activity_ids: ids.clone(),
-            },
-            &track_map,
-        );
-        let mut reversed_overlaps = overlaps;
-        reversed_overlaps.reverse();
-        let reversed = run(
-            OverlapCluster {
-                overlaps: reversed_overlaps,
-                activity_ids: ids,
-            },
-            &track_map,
-        );
+        let forward = run(&passes, &track_map);
+        let mut reversed_passes = passes;
+        reversed_passes.reverse();
+        let reversed = run(&reversed_passes, &track_map);
 
         assert!(
             forward.polyline == line(0.0),
@@ -829,5 +752,18 @@ mod process_cluster_tests {
             "the medoid sits inside the other passes, got {}",
             forward.stability
         );
+    }
+}
+
+#[cfg(test)]
+mod scale_name_tests {
+    use super::*;
+
+    #[test]
+    fn from_str_never_fails() {
+        let Ok(unknown) = "nonsense".parse::<ScaleName>();
+        assert_eq!(unknown, ScaleName::Medium);
+        let Ok(long) = "Extra_Long".parse::<ScaleName>();
+        assert_eq!(long, ScaleName::ExtraLong);
     }
 }

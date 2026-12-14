@@ -1299,11 +1299,10 @@ fn main() {
             let t = Instant::now();
             let sections = match name {
                 "unified" => {
-                    let out = tracematch::detect_sections_dated(
-                        &tracks,
-                        &seconds,
-                        &sport_types,
-                        &start_epochs,
+                    let out = tracematch::detect_batch(
+                        &tracematch::DetectInput::new(&tracks, &sport_types)
+                            .with_seconds(&seconds)
+                            .with_start_epochs(&start_epochs),
                         &section_config,
                         &tracematch::Tunables::DEFAULT,
                     );
@@ -1518,11 +1517,10 @@ fn main() {
                 .map(|(id, _)| (id.clone(), "All".to_string()))
                 .collect();
             let t = Instant::now();
-            let sections = tracematch::detect_sections_dated(
-                &tracks,
-                &secs,
-                &types,
-                &start_epochs,
+            let sections = tracematch::detect_batch(
+                &tracematch::DetectInput::new(&tracks, &types)
+                    .with_seconds(&secs)
+                    .with_start_epochs(&start_epochs),
                 &section_config,
                 &tracematch::Tunables::DEFAULT,
             )
@@ -2394,20 +2392,18 @@ fn main() {
                 let cell_m = tracematch::sections::cluster_cell_size(&cfg);
                 let same_traffic = tracematch::sections::same_traffic_share(&cfg);
                 let t0 = Instant::now();
-                let full = tracematch::detect_sections_dated(
-                    &tracks,
-                    &all_secs,
-                    &types,
-                    &start_epochs,
+                let full = tracematch::detect_batch(
+                    &tracematch::DetectInput::new(&tracks, &types)
+                        .with_seconds(&all_secs)
+                        .with_start_epochs(&start_epochs),
                     &cfg,
                     &tun,
                 )
                 .sections;
-                let jk = tracematch::detect_sections_dated(
-                    &jk_tracks,
-                    &jk_secs,
-                    &types,
-                    &start_epochs,
+                let jk = tracematch::detect_batch(
+                    &tracematch::DetectInput::new(&jk_tracks, &types)
+                        .with_seconds(&jk_secs)
+                        .with_start_epochs(&start_epochs),
                     &cfg,
                     &tun,
                 )
@@ -2566,11 +2562,10 @@ fn main() {
                     .collect()
             };
             let detect = |ts: &[(String, Vec<GpsPoint>)], ss: &[&[f64]]| -> Vec<FrequentSection> {
-                tracematch::detect_sections_dated(
-                    ts,
-                    ss,
-                    &types(ts),
-                    &start_epochs,
+                tracematch::detect_batch(
+                    &tracematch::DetectInput::new(ts, &types(ts))
+                        .with_seconds(ss)
+                        .with_start_epochs(&start_epochs),
                     &section_config,
                     &tracematch::Tunables::DEFAULT,
                 )

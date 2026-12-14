@@ -15,8 +15,8 @@ mod shapes;
 use std::collections::HashMap;
 use tracematch::geo_utils::haversine_distance;
 use tracematch::{
-    FrequentSection, GpsPoint, SectionConfig, SectionEvidenceCache, SectionUpdatePolicy,
-    detect_sections_incremental_cached_with_policy,
+    DetectInput, FrequentSection, GpsPoint, SectionConfig, SectionEvidenceCache,
+    SectionUpdatePolicy, detect_fold,
 };
 
 fn endpoints_match(a: &FrequentSection, b: &FrequentSection, tol_m: f64) -> bool {
@@ -70,16 +70,16 @@ fn drip_tracks_with_pins(
     for (step, (id, pts)) in tracks.iter().enumerate() {
         pool.push((id.clone(), pts.clone()));
         let new_ids = [pool.last().unwrap().0.as_str()];
-        let res = detect_sections_incremental_cached_with_policy(
+        let res = detect_fold(
             &mut cache,
             &catalogue,
-            &pool,
+            &DetectInput::new(&pool, &sports),
             &new_ids,
-            &[],
-            &sports,
             &cfg,
             &policy,
-        );
+            None,
+        )
+        .unwrap();
         catalogue = res.catalogue.clone();
         last = Some(res);
         if step + 1 == pin_after {
@@ -201,16 +201,16 @@ fn unpin_releases_the_withheld_recut() {
     for (step, (id, pts)) in tracks.iter().enumerate() {
         pool.push((id.clone(), pts.clone()));
         let new_ids = [pool.last().unwrap().0.as_str()];
-        let res = detect_sections_incremental_cached_with_policy(
+        let res = detect_fold(
             &mut cache,
             &catalogue,
-            &pool,
+            &DetectInput::new(&pool, &sports),
             &new_ids,
-            &[],
-            &sports,
             &cfg,
             &policy,
-        );
+            None,
+        )
+        .unwrap();
         if !trunk_id.is_empty() {
             withheld |= res.held.iter().any(|h| h.previous.id == trunk_id);
         }
@@ -227,16 +227,16 @@ fn unpin_releases_the_withheld_recut() {
     );
 
     policy.pinned_ids.clear();
-    let res = detect_sections_incremental_cached_with_policy(
+    let res = detect_fold(
         &mut cache,
         &catalogue,
-        &pool,
+        &DetectInput::new(&pool, &sports),
         &[],
-        &[],
-        &sports,
         &cfg,
         &policy,
-    );
+        None,
+    )
+    .unwrap();
     assert!(res.held.is_empty(), "an unpinned fold withholds nothing");
     assert!(
         res.changed.iter().any(|c| c.previous.id == trunk_id),
@@ -348,16 +348,16 @@ fn freeze_all_holds_geometry_but_not_existence() {
         } else {
             policy_frozen.clone()
         };
-        let res = detect_sections_incremental_cached_with_policy(
+        let res = detect_fold(
             &mut cache,
             &catalogue,
-            &pool,
+            &DetectInput::new(&pool, &sports),
             &new_ids,
-            &[],
-            &sports,
             &cfg,
             &policy,
-        );
+            None,
+        )
+        .unwrap();
         if step == 5 {
             frozen_at = res.catalogue.clone();
         }
@@ -400,16 +400,16 @@ fn default_policy_delta_is_internally_consistent() {
         pool.push((id.clone(), pts.clone()));
         let new_ids = [pool.last().unwrap().0.as_str()];
         let prior = catalogue.clone();
-        let res = detect_sections_incremental_cached_with_policy(
+        let res = detect_fold(
             &mut cache,
             &catalogue,
-            &pool,
+            &DetectInput::new(&pool, &sports),
             &new_ids,
-            &[],
-            &sports,
             &cfg,
             &SectionUpdatePolicy::default(),
-        );
+            None,
+        )
+        .unwrap();
         assert!(res.held.is_empty(), "default policy holds nothing back");
         assert_eq!(
             prior.len(),
@@ -539,30 +539,30 @@ fn a_fold_elsewhere_leaves_a_clusters_directions_alone() {
         let mut cache = SectionEvidenceCache::new();
 
         let home_ids: Vec<&str> = home.iter().map(|(id, _)| id.as_str()).collect();
-        let before = detect_sections_incremental_cached_with_policy(
+        let before = detect_fold(
             &mut cache,
             &[],
-            &home,
+            &DetectInput::new(&home, &sports),
             &home_ids,
-            &[],
-            &sports,
             &cfg,
             &policy,
-        );
+            None,
+        )
+        .unwrap();
         assert!(!before.catalogue.is_empty(), "{shape}: no section at home");
 
         let mut pool = home.clone();
         pool.extend(away.iter().cloned());
-        let after = detect_sections_incremental_cached_with_policy(
+        let after = detect_fold(
             &mut cache,
             &before.catalogue,
-            &pool,
+            &DetectInput::new(&pool, &sports),
             &[away[0].0.as_str()],
-            &[],
-            &sports,
             &cfg,
             &policy,
-        );
+            None,
+        )
+        .unwrap();
 
         for held in &before.catalogue {
             let next = after

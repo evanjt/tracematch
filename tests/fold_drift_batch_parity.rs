@@ -11,9 +11,8 @@ mod shapes;
 use std::collections::HashMap;
 use tracematch::scenarios::{LifecycleActivity, LifecycleConfig, LifecycleCorpus};
 use tracematch::{
-    FrequentSection, GpsPoint, SectionConfig, SectionEvidenceCache, SectionUpdatePolicy, Tunables,
-    detect_sections, detect_sections_dated, detect_sections_incremental_cached_with_policy,
-    detect_sections_incremental_dated,
+    DetectInput, FrequentSection, GpsPoint, SectionConfig, SectionEvidenceCache,
+    SectionUpdatePolicy, Tunables, detect_batch, detect_fold, detect_sections,
 };
 
 /// Ground, not count: the two paths mint their own ids, so a section is the
@@ -54,16 +53,16 @@ fn drip(
         let arriving: Vec<String> = bucket.iter().map(|(id, _)| id.clone()).collect();
         pool.extend(bucket.iter().cloned());
         let new_ids: Vec<&str> = arriving.iter().map(String::as_str).collect();
-        catalogue = detect_sections_incremental_cached_with_policy(
+        catalogue = detect_fold(
             &mut cache,
             &catalogue,
-            &pool,
+            &DetectInput::new(&pool, sports),
             &new_ids,
-            &[],
-            sports,
             cfg,
             &SectionUpdatePolicy::default(),
+            None,
         )
+        .unwrap()
         .catalogue;
     }
     catalogue
@@ -132,37 +131,39 @@ fn one_ride_per_fold_converges_to_the_batch() {
     let mut pool = tracks_of(&corpus.through_d());
     let ids: Vec<&str> = pool.iter().map(|(id, _)| id.as_str()).collect();
     let mut cache = SectionEvidenceCache::new();
-    let mut catalogue = detect_sections_incremental_dated(
+    let mut catalogue = detect_fold(
         &mut cache,
         &[],
-        &pool,
+        &DetectInput::new(&pool, &sports).with_start_epochs(&starts),
         &ids,
-        &[],
-        &sports,
-        &starts,
         &cfg,
         &policy,
+        None,
     )
+    .unwrap()
     .catalogue;
     let mut rides: Vec<&LifecycleActivity> = corpus.bucket_e_delta.iter().collect();
     rides.sort_by_key(|a| a.start_date_unix);
     for ride in rides {
         pool.push((ride.id.clone(), ride.gps_points.clone()));
-        catalogue = detect_sections_incremental_dated(
+        catalogue = detect_fold(
             &mut cache,
             &catalogue,
-            &pool,
+            &DetectInput::new(&pool, &sports).with_start_epochs(&starts),
             &[ride.id.as_str()],
-            &[],
-            &sports,
-            &starts,
             &cfg,
             &policy,
+            None,
         )
+        .unwrap()
         .catalogue;
     }
 
-    let batch = detect_sections_dated(&pool, &[], &sports, &starts, &cfg, &Tunables::DEFAULT);
+    let batch = detect_batch(
+        &DetectInput::new(&pool, &sports).with_start_epochs(&starts),
+        &cfg,
+        &Tunables::DEFAULT,
+    );
     assert_eq!(
         ground(&catalogue),
         ground(&batch.sections),

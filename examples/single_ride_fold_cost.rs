@@ -29,8 +29,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use tracematch::{
-    FrequentSection, GpsPoint, SectionConfig, SectionEvidenceCache, SectionUpdatePolicy,
-    detect_sections_incremental_dated,
+    DetectInput, FrequentSection, GpsPoint, SectionConfig, SectionEvidenceCache,
+    SectionUpdatePolicy, detect_fold,
 };
 
 struct Pool {
@@ -54,17 +54,18 @@ impl Pool {
             .iter()
             .map(|(id, _)| self.seconds.get(id).map_or(&[][..], |s| s.as_slice()))
             .collect();
-        detect_sections_incremental_dated(
+        detect_fold(
             cache,
             existing,
-            pool,
+            &DetectInput::new(pool, &self.sports)
+                .with_seconds(&seconds)
+                .with_start_epochs(&self.starts),
             new_ids,
-            &seconds,
-            &self.sports,
-            &self.starts,
             config,
             &SectionUpdatePolicy::default(),
+            None,
         )
+        .unwrap()
         .catalogue
     }
 }

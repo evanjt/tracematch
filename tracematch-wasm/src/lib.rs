@@ -190,13 +190,7 @@ pub fn detect_sections(
         serde_json::from_str(tunables_json).map_err(|e| JsError::new(&e.to_string()))?
     };
 
-    let detection = tracematch::detect_sections_explained(
-        &tracks,
-        &seconds,
-        &sport_types,
-        &config,
-        &tunables,
-    );
+    let detection = tracematch::detect_batch(&tracematch::DetectInput::new(&tracks, &sport_types).with_seconds(&seconds), &config, &tunables);
 
     // `Detection` carries no serde derive, so mirror it here.
     #[derive(serde::Serialize)]

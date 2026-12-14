@@ -264,11 +264,10 @@ fn main() {
     let tun = tracematch::Tunables::DEFAULT;
 
     let t = Instant::now();
-    let full = tracematch::detect_sections_dated(
-        &tracks,
-        &seconds,
-        &sport_types,
-        &start_epochs,
+    let full = tracematch::detect_batch(
+        &tracematch::DetectInput::new(&tracks, &sport_types)
+            .with_seconds(&seconds)
+            .with_start_epochs(&start_epochs),
         &config,
         &tun,
     )
@@ -317,17 +316,18 @@ fn main() {
         let ids: Vec<&str> = tracks.iter().map(|(i, _)| i.as_str()).collect();
         let mut cache = tracematch::SectionEvidenceCache::new();
         let t = Instant::now();
-        let base = tracematch::detect_sections_incremental_dated(
+        let base = tracematch::detect_fold(
             &mut cache,
             &[],
-            &tracks,
+            &tracematch::DetectInput::new(&tracks, &sport_types)
+                .with_seconds(&seconds)
+                .with_start_epochs(&start_epochs),
             &ids,
-            &seconds,
-            &sport_types,
-            &start_epochs,
             &config,
             &tracematch::SectionUpdatePolicy::default(),
-        );
+            None,
+        )
+        .unwrap();
         println!(
             "\nwarm cache: cold fold {} sections in {} ms",
             base.catalogue.len(),
@@ -359,17 +359,18 @@ fn main() {
         ] {
             let mut c = cache.clone();
             let t = Instant::now();
-            let r = tracematch::detect_sections_incremental_dated(
+            let r = tracematch::detect_fold(
                 &mut c,
                 &[],
-                &tracks,
+                &tracematch::DetectInput::new(&tracks, &sport_types)
+                    .with_seconds(&seconds)
+                    .with_start_epochs(&start_epochs),
                 &[],
-                &seconds,
-                &sport_types,
-                &start_epochs,
                 &cfg,
                 &tracematch::SectionUpdatePolicy::default(),
-            );
+                None,
+            )
+            .unwrap();
             println!(
                 "  {:<28} {:>6} ms -> {} sections",
                 label,
@@ -448,9 +449,14 @@ fn main() {
         let kt: Vec<(String, Vec<GpsPoint>)> = keep.iter().map(|&i| tracks[i].clone()).collect();
         let ks: Vec<&[f64]> = keep.iter().map(|&i| seconds[i]).collect();
         let t = Instant::now();
-        let cs =
-            tracematch::detect_sections_dated(&kt, &ks, &sport_types, &start_epochs, &config, &tun)
-                .sections;
+        let cs = tracematch::detect_batch(
+            &tracematch::DetectInput::new(&kt, &sport_types)
+                .with_seconds(&ks)
+                .with_start_epochs(&start_epochs),
+            &config,
+            &tun,
+        )
+        .sections;
         let ms = t.elapsed().as_millis();
         // Compare over the whole region the kept clusters cover.
         let mut agree = 0;
@@ -514,11 +520,10 @@ fn main() {
         let sub_seconds: Vec<&[f64]> = idx.iter().map(|&i| seconds[i]).collect();
 
         let t = Instant::now();
-        let sub = tracematch::detect_sections_dated(
-            &sub_tracks,
-            &sub_seconds,
-            &sport_types,
-            &start_epochs,
+        let sub = tracematch::detect_batch(
+            &tracematch::DetectInput::new(&sub_tracks, &sport_types)
+                .with_seconds(&sub_seconds)
+                .with_start_epochs(&start_epochs),
             &config,
             &tun,
         )
@@ -629,11 +634,10 @@ fn main() {
             let sub_pts: usize = sub_tracks.iter().map(|(_, p)| p.len()).sum();
             let empty: Vec<&[f64]> = vec![&[]; clip_tracks.len()];
             let t = Instant::now();
-            let clipped = tracematch::detect_sections_dated(
-                &clip_tracks,
-                &empty,
-                &clip_sports,
-                &clip_epochs,
+            let clipped = tracematch::detect_batch(
+                &tracematch::DetectInput::new(&clip_tracks, &clip_sports)
+                    .with_seconds(&empty)
+                    .with_start_epochs(&clip_epochs),
                 &config,
                 &tun,
             )
@@ -685,11 +689,10 @@ fn main() {
                 let mut plus_seconds = sub_seconds.clone();
                 plus_tracks.push(tracks[f].clone());
                 plus_seconds.push(seconds[f]);
-                let plus = tracematch::detect_sections_dated(
-                    &plus_tracks,
-                    &plus_seconds,
-                    &sport_types,
-                    &start_epochs,
+                let plus = tracematch::detect_batch(
+                    &tracematch::DetectInput::new(&plus_tracks, &sport_types)
+                        .with_seconds(&plus_seconds)
+                        .with_start_epochs(&start_epochs),
                     &config,
                     &tun,
                 )

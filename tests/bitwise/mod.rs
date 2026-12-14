@@ -35,7 +35,7 @@ use baseline::Band;
 use tracematch::sections::FrequentSection;
 use tracematch::{
     GpsPoint, SectionConfig, SectionEvidenceCache, SectionUpdatePolicy, Tunables,
-    sections::{confirmed_lift_spans_tuned, detect_sections_incremental_dated},
+    sections::{DetectInput, confirmed_lift_spans_tuned, detect_fold},
 };
 
 pub struct Corpus {
@@ -282,17 +282,18 @@ pub fn fold(
     c: &Corpus,
     config: &SectionConfig,
 ) -> Vec<FrequentSection> {
-    detect_sections_incremental_dated(
+    detect_fold(
         cache,
         existing,
-        pool,
+        &DetectInput::new(pool, &c.sports)
+            .with_seconds(&seconds_view(pool, c))
+            .with_start_epochs(&c.starts),
         new_ids,
-        &seconds_view(pool, c),
-        &c.sports,
-        &c.starts,
         config,
         &SectionUpdatePolicy::default(),
+        None,
     )
+    .unwrap()
     .catalogue
 }
 

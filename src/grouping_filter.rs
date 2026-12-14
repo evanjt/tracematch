@@ -56,24 +56,33 @@ impl EndpointCell {
         }
     }
 
-    /// This cell plus the 8 adjacent cells (3×3 neighbourhood).
-    pub fn with_neighbors(&self) -> [EndpointCell; 9] {
-        let mut out = [Self {
-            lat_idx: 0,
-            lng_idx: 0,
-        }; 9];
-        let mut i = 0;
+    /// This cell plus its neighbours: one row either side, and enough
+    /// columns either side to span the endpoint threshold east-west.
+    ///
+    /// Longitude degrees shrink towards the poles, so a cell is narrower
+    /// east-west there. The column reach is sized from the cell's rows, one
+    /// either side included, at their highest latitude.
+    pub fn with_neighbors(&self, cell_size_deg: f64) -> Vec<EndpointCell> {
+        let reach = lng_reach(self.lat_idx, cell_size_deg);
+        let mut out = Vec::with_capacity(3 * (2 * reach as usize + 1));
         for dlat in -1..=1 {
-            for dlng in -1..=1 {
-                out[i] = EndpointCell {
+            for dlng in -reach..=reach {
+                out.push(EndpointCell {
                     lat_idx: self.lat_idx + dlat,
                     lng_idx: self.lng_idx + dlng,
-                };
-                i += 1;
+                });
             }
         }
         out
     }
+}
+
+/// Columns either side of a cell that cover the endpoint threshold. A cell
+/// is `cell_size_for_endpoint_threshold` degrees wide, 4× the threshold at
+/// the equator, so one column suffices until cos(lat) drops below 1/4.
+fn lng_reach(lat_idx: i32, cell_size_deg: f64) -> i32 {
+    let highest = (f64::from(lat_idx.abs() + 2) * cell_size_deg).min(89.0);
+    (1.0 / (4.0 * highest.to_radians().cos())).ceil().max(1.0) as i32
 }
 
 /// The start and end cells of a single route, used to register the
@@ -162,7 +171,10 @@ pub fn cell_size_for_endpoint_threshold(endpoint_threshold_meters: f64) -> f64 {
 /// applies its own AMD + endpoint + middle-point checks on the result,
 /// so the filter doesn't need to be exact, it only needs to never DROP
 /// a pair that the strict grouping gate would accept.
-pub fn endpoint_grid_filtered_pairs(endpoints: &[RouteEndpointCells]) -> Vec<(usize, usize)> {
+pub fn endpoint_grid_filtered_pairs(
+    endpoints: &[RouteEndpointCells],
+    cell_size_deg: f64,
+) -> Vec<(usize, usize)> {
     // Inverted index: cell -> list of route indices that have an endpoint there.
     // A route registers in 1-2 distinct cells (1 if it's a loop with start ≈ end).
     let mut grid_index: HashMap<EndpointCell, Vec<usize>> = HashMap::new();
@@ -179,7 +191,7 @@ pub fn endpoint_grid_filtered_pairs(endpoints: &[RouteEndpointCells]) -> Vec<(us
     let mut candidate_pairs: HashSet<(usize, usize)> = HashSet::new();
     for (idx, ep) in endpoints.iter().enumerate() {
         for anchor in [ep.start, ep.end] {
-            for neighbour in anchor.with_neighbors() {
+            for neighbour in anchor.with_neighbors(cell_size_deg) {
                 if let Some(indices) = grid_index.get(&neighbour) {
                     for &other_idx in indices {
                         if other_idx == idx {
@@ -249,7 +261,7 @@ mod tests {
         // Two routes starting and ending within 100m of each other.
         let r0 = RouteEndpointCells::new(&pt(46.0, 7.0), &pt(46.01, 7.01), cell_size);
         let r1 = RouteEndpointCells::new(&pt(46.0001, 7.0001), &pt(46.0101, 7.0101), cell_size);
-        let pairs = endpoint_grid_filtered_pairs(&[r0, r1]);
+        let pairs = endpoint_grid_filtered_pairs(&[r0, r1], cell_size);
         assert_eq!(pairs, vec![(0, 1)]);
     }
 
@@ -259,7 +271,7 @@ mod tests {
         // Two routes 10km apart at both endpoints.
         let r0 = RouteEndpointCells::new(&pt(46.0, 7.0), &pt(46.01, 7.01), cell_size);
         let r1 = RouteEndpointCells::new(&pt(46.1, 7.0), &pt(46.11, 7.01), cell_size);
-        let pairs = endpoint_grid_filtered_pairs(&[r0, r1]);
+        let pairs = endpoint_grid_filtered_pairs(&[r0, r1], cell_size);
         assert!(pairs.is_empty(), "expected far routes to be pruned");
     }
 
@@ -273,7 +285,7 @@ mod tests {
         let p2 = pt(46.01, 7.01);
         let r0 = RouteEndpointCells::new(&p1, &p2, cell_size);
         let r1 = RouteEndpointCells::new(&p2, &p1, cell_size);
-        let pairs = endpoint_grid_filtered_pairs(&[r0, r1]);
+        let pairs = endpoint_grid_filtered_pairs(&[r0, r1], cell_size);
         assert_eq!(
             pairs,
             vec![(0, 1)],
@@ -290,7 +302,7 @@ mod tests {
         let r0 = RouteEndpointCells::new(&p, &p, cell_size);
         let r1 = RouteEndpointCells::new(&pt(46.0001, 7.0001), &pt(46.0001, 7.0001), cell_size);
         assert_eq!(r0.start, r0.end);
-        let pairs = endpoint_grid_filtered_pairs(&[r0, r1]);
+        let pairs = endpoint_grid_filtered_pairs(&[r0, r1], cell_size);
         assert_eq!(pairs, vec![(0, 1)]);
     }
 
@@ -309,7 +321,7 @@ mod tests {
         r0.loop_footprint = Some(footprint(46.0));
         r1.loop_footprint = Some(footprint(46.0));
         r2.loop_footprint = Some(footprint(46.5));
-        let pairs = endpoint_grid_filtered_pairs(&[r0, r1, r2]);
+        let pairs = endpoint_grid_filtered_pairs(&[r0, r1, r2], cell_size);
         assert_eq!(pairs, vec![(0, 1)]);
     }
 
@@ -317,7 +329,7 @@ mod tests {
     fn no_self_pairs() {
         let cell_size = cell_size_for_endpoint_threshold(250.0);
         let r0 = RouteEndpointCells::new(&pt(46.0, 7.0), &pt(46.01, 7.01), cell_size);
-        let pairs = endpoint_grid_filtered_pairs(&[r0]);
+        let pairs = endpoint_grid_filtered_pairs(&[r0], cell_size);
         assert!(pairs.is_empty());
     }
 
@@ -331,7 +343,7 @@ mod tests {
         let routes: Vec<_> = (0..4)
             .map(|_| RouteEndpointCells::new(&p, &p, cell_size))
             .collect();
-        let pairs = endpoint_grid_filtered_pairs(&routes);
+        let pairs = endpoint_grid_filtered_pairs(&routes, cell_size);
         assert_eq!(
             pairs,
             vec![(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
@@ -360,11 +372,35 @@ mod tests {
                 &pt(46.01 + offset_deg, 7.01),
                 cell_size,
             );
-            let pairs = endpoint_grid_filtered_pairs(&[anchor, partner]);
+            let pairs = endpoint_grid_filtered_pairs(&[anchor, partner], cell_size);
             assert_eq!(
                 pairs,
                 vec![(0, 1)],
                 "routes with starts {offset_m} m apart (< threshold {threshold_m} m) MUST be emitted"
+            );
+        }
+    }
+
+    #[test]
+    fn east_west_pairs_within_threshold_are_emitted_near_the_pole() {
+        let threshold_m = 250.0;
+        let cell_size = cell_size_for_endpoint_threshold(threshold_m);
+        let lat = 80.0_f64;
+        let offset_deg = 200.0 / (111_000.0 * lat.to_radians().cos());
+        // Start each pair 0.9 of a cell into a column so the partner lands two columns over.
+        for column in [7, 40, 100] {
+            let base_lng = (f64::from(column) + 0.9) * cell_size;
+            let a =
+                RouteEndpointCells::new(&pt(lat, base_lng), &pt(lat + 0.05, base_lng), cell_size);
+            let b = RouteEndpointCells::new(
+                &pt(lat, base_lng + offset_deg),
+                &pt(lat + 0.05, base_lng + offset_deg),
+                cell_size,
+            );
+            assert_eq!(
+                endpoint_grid_filtered_pairs(&[a, b], cell_size),
+                vec![(0, 1)],
+                "column {column}"
             );
         }
     }
@@ -426,7 +462,7 @@ mod tests {
             .iter()
             .map(|s| RouteEndpointCells::new(&s.start_point, &s.end_point, cell_size))
             .collect();
-        let filter_pairs = endpoint_grid_filtered_pairs(&endpoints);
+        let filter_pairs = endpoint_grid_filtered_pairs(&endpoints, cell_size);
 
         // Naive pair set
         let naive_pairs: Vec<(usize, usize)> = (0..sigs.len())

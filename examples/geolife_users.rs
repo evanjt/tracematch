@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use tracematch::{
-    FrequentSection, GpsPoint, MatchConfig, RouteSignature, SectionConfig, Tunables,
-    detect_sections_dated, geo_utils::haversine_distance, group_signatures_parallel,
+    DetectInput, FrequentSection, GpsPoint, MatchConfig, RouteSignature, SectionConfig, Tunables,
+    detect_batch, geo_utils::haversine_distance, group_signatures_parallel,
     matching::resample_route,
 };
 
@@ -156,11 +156,10 @@ fn detect(trips: &[&GeoTrajectory]) -> (Vec<FrequentSection>, f64) {
             .iter()
             .filter_map(|t| day_of(&t.date).map(|d| (t.id.clone(), d * 86_400)))
             .collect();
-        detect_sections_dated(
-            &tracks,
-            &seconds,
-            &sports,
-            &start_epochs,
+        detect_batch(
+            &DetectInput::new(&tracks, &sports)
+                .with_seconds(&seconds)
+                .with_start_epochs(&start_epochs),
             &config,
             &Tunables::DEFAULT,
         )

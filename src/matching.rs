@@ -85,26 +85,61 @@ pub fn resample_for_comparison(
     resample_route(points, target_count)
 }
 
-/// Calculate Average Minimum Distance from route1 to route2.
+/// Per-point `(lat, lng, cos lat)` in radians, the cache the nearest-vertex
+/// scan reads.
+pub(crate) fn trig_points(points: &[GpsPoint]) -> Vec<(f64, f64, f64)> {
+    points
+        .iter()
+        .map(|p| {
+            let lat = p.latitude.to_radians();
+            (lat, p.longitude.to_radians(), lat.cos())
+        })
+        .collect()
+}
+
+/// One direction of Average Minimum Distance: the mean over `a` of the
+/// distance to the nearest vertex of `b`. Empty input is `f64::INFINITY`.
 ///
-/// For each point in route1, find the minimum distance to any point in route2.
-/// Return the average of these minimum distances.
-pub fn average_min_distance(route1: &[GpsPoint], route2: &[GpsPoint]) -> f64 {
-    if route1.is_empty() || route2.is_empty() {
+/// The haversine distance is monotone in its half-chord term, so the scan
+/// compares that cheap term and the full formula runs once per source point.
+/// The first vertex wins a tie, and the value equals the plain minimum over
+/// every haversine distance.
+pub(crate) fn amd_directed(
+    a: &[GpsPoint],
+    a_trig: &[(f64, f64, f64)],
+    b: &[GpsPoint],
+    b_trig: &[(f64, f64, f64)],
+) -> f64 {
+    if a.is_empty() || b.is_empty() {
         return f64::INFINITY;
     }
-
-    let total_min_dist: f64 = route1
+    let total: f64 = a
         .iter()
-        .map(|p1| {
-            route2
-                .iter()
-                .map(|p2| haversine_distance(p1, p2))
-                .fold(f64::INFINITY, f64::min)
+        .zip(a_trig)
+        .map(|(p1, &(lat1, lng1, cos1))| {
+            let mut best_term = f64::INFINITY;
+            let mut best_j = 0usize;
+            for (j, &(lat2, lng2, cos2)) in b_trig.iter().enumerate() {
+                let sdlat = ((lat2 - lat1) * 0.5).sin();
+                let sdlng = ((lng2 - lng1) * 0.5).sin();
+                let term = sdlat * sdlat + cos1 * cos2 * sdlng * sdlng;
+                if term < best_term {
+                    best_term = term;
+                    best_j = j;
+                }
+            }
+            haversine_distance(p1, &b[best_j])
         })
         .sum();
+    total / a.len() as f64
+}
 
-    total_min_dist / route1.len() as f64
+/// Average Minimum Distance from route1 to route2.
+///
+/// For each point in route1, find the nearest vertex of route2. Return the
+/// average of these distances, or infinity when either route is empty.
+pub fn average_min_distance(route1: &[GpsPoint], route2: &[GpsPoint]) -> f64 {
+    amd_directed(route1, &trig_points(route1), route2, &trig_points(route2))
 }
 
 const METRES_PER_DEGREE: f64 = 111_195.0;
@@ -556,6 +591,56 @@ pub(crate) fn point_at_distance(
 mod comparison_tests {
     use super::*;
 
+    fn plain_amd(a: &[GpsPoint], b: &[GpsPoint]) -> f64 {
+        let total: f64 = a
+            .iter()
+            .map(|p| {
+                b.iter()
+                    .map(|q| crate::geo_utils::haversine_distance(p, q))
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .sum();
+        total / a.len() as f64
+    }
+
+    #[test]
+    fn average_min_distance_is_bitwise_the_plain_scan() {
+        let wiggle = |n: usize, k: f64| -> Vec<GpsPoint> {
+            (0..n)
+                .map(|i| {
+                    let t = i as f64;
+                    GpsPoint::new(
+                        47.0 + t * 0.0004 + (t * k).sin() * 1e-4,
+                        8.0 + (t * k).cos() * 2e-4,
+                    )
+                })
+                .collect()
+        };
+        // Repeated vertices tie on distance, so the first nearest must win the same way.
+        let mut tied = wiggle(40, 0.7);
+        tied.extend(wiggle(40, 0.7));
+        for (a, b) in [
+            (wiggle(50, 0.3), wiggle(50, 0.9)),
+            (tied.clone(), wiggle(30, 0.5)),
+        ] {
+            assert_eq!(
+                average_min_distance(&a, &b).to_bits(),
+                plain_amd(&a, &b).to_bits()
+            );
+            assert_eq!(
+                average_min_distance(&b, &a).to_bits(),
+                plain_amd(&b, &a).to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn average_min_distance_empty_is_infinite_both_ways() {
+        let pts = [GpsPoint::new(47.0, 8.0)];
+        assert_eq!(average_min_distance(&[], &pts), f64::INFINITY);
+        assert_eq!(average_min_distance(&pts, &[]), f64::INFINITY);
+    }
+
     #[test]
     fn length_ratio_floor_is_one_value() {
         assert!(crate::grouping::distance_ratio_ok(
@@ -587,5 +672,40 @@ mod comparison_tests {
                 prepared.map(|m| (m.match_percentage, m.direction))
             );
         }
+    }
+
+    #[test]
+    fn directed_scan_matches_plain_haversine_scan_on_ties() {
+        let plain = |a: &[GpsPoint], b: &[GpsPoint]| -> f64 {
+            let total: f64 = a
+                .iter()
+                .map(|p| {
+                    b.iter()
+                        .map(|q| haversine_distance(p, q))
+                        .fold(f64::INFINITY, f64::min)
+                })
+                .sum();
+            total / a.len() as f64
+        };
+        let a: Vec<GpsPoint> = (0..40)
+            .map(|i| GpsPoint::new(64.1 + i as f64 * 0.0003, -21.9 + (i % 3) as f64 * 0.0002))
+            .collect();
+        // Duplicate vertices and a mirrored pair make exact ties.
+        let mut b: Vec<GpsPoint> = (0..40)
+            .map(|i| GpsPoint::new(64.1 + i as f64 * 0.0003, -21.9 + 0.0004))
+            .collect();
+        b.push(b[5]);
+        b.push(GpsPoint::new(64.1003, -21.9 - 0.0004));
+        b.push(GpsPoint::new(64.1003, -21.9 + 0.0004));
+        assert_eq!(
+            average_min_distance(&a, &b).to_bits(),
+            plain(&a, &b).to_bits()
+        );
+        assert_eq!(
+            average_min_distance(&b, &a).to_bits(),
+            plain(&b, &a).to_bits()
+        );
+        assert_eq!(average_min_distance(&[], &b), f64::INFINITY);
+        assert_eq!(average_min_distance(&a, &[]), f64::INFINITY);
     }
 }

@@ -165,7 +165,7 @@ prevents is a catalogue that differs between runs on the same input.
 
 ## Heart cells under GPS noise (2026-09-27)
 
-Measured on tracematch `bc1855e` through `detect_sections_dated`, with
+Measured on tracematch `bc1855e` through `detect_batch`, with
 `SectionConfig::default()` and `Tunables::DEFAULT`. The synthetic lifecycle
 pool held 24 activities and 16,167 points, no initial noise, eight configured
 parallel-street activities and a 25 m street offset. Only bucket A was used.

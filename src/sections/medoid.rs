@@ -3,7 +3,6 @@
 //! The medoid is the actual GPS trace with minimum total AMD (Average Minimum Distance)
 //! to all other traces. This ensures we return REAL GPS points, not artificial interpolations.
 
-use super::overlap::OverlapCluster;
 use crate::GpsPoint;
 use crate::matching;
 #[cfg(feature = "parallel")]
@@ -13,6 +12,9 @@ use std::collections::{HashMap, HashSet};
 
 /// One pass of a medoid's candidate set: interned track, start, end.
 pub(crate) type PassKey = (u32, u32, u32);
+
+/// One pass of a cluster: the activity id and the range of its track.
+pub(crate) type Pass<'a> = (&'a str, usize, usize);
 
 /// An unordered pair of passes, the lower key first.
 type PairKey = (PassKey, PassKey);
@@ -90,17 +92,17 @@ pub(crate) struct MedoidCtx<'a> {
 /// This ensures we return REAL GPS points, not artificial interpolations.
 #[cfg(all(test, feature = "synthetic"))]
 pub(crate) fn select_medoid(
-    cluster: &OverlapCluster,
+    passes: &[Pass<'_>],
     track_map: &HashMap<&str, &[GpsPoint]>,
 ) -> (String, Vec<GpsPoint>) {
-    select_medoid_with(cluster, track_map, None, &mut MedoidFresh::default())
+    select_medoid_with(passes, track_map, None, &mut MedoidFresh::default())
 }
 
 /// `select_medoid` reading pair scores from `ctx` where it holds them, and writing what it computed into `fresh`. The pick is the
 /// same with or without a memo: every value is pure in its passes' points,
 /// and the comparison set and tie rule read only the canonical order.
 pub(crate) fn select_medoid_with(
-    cluster: &OverlapCluster,
+    passes: &[Pass<'_>],
     track_map: &HashMap<&str, &[GpsPoint]>,
     ctx: Option<MedoidCtx<'_>>,
     fresh: &mut MedoidFresh,
@@ -111,23 +113,18 @@ pub(crate) fn select_medoid_with(
     let mut candidates: Vec<(&str, usize, usize, &[GpsPoint])> = Vec::new();
     let mut seen: HashSet<(&str, usize, usize)> = HashSet::new();
 
-    for overlap in &cluster.overlaps {
-        for (id, range) in [
-            (overlap.activity_a.as_str(), overlap.range_a),
-            (overlap.activity_b.as_str(), overlap.range_b),
-        ] {
-            if seen.insert((id, range.0, range.1))
-                && let Some(track) = track_map.get(id)
-            {
-                let end = range.1.min(track.len());
-                if range.0 < end {
-                    candidates.push((id, range.0, end, &track[range.0..end]));
-                }
+    for &(id, start, end) in passes {
+        if seen.insert((id, start, end))
+            && let Some(track) = track_map.get(id)
+        {
+            let end = end.min(track.len());
+            if start < end {
+                candidates.push((id, start, end, &track[start..end]));
             }
         }
     }
 
-    // The overlaps arrive in whatever order the caller assembled them, and both
+    // The passes arrive in whatever order the caller assembled them, and both
     // the sampled comparison set and the first-wins tie-breaks below read
     // positions. Canonicalise by (activity, range) so the medoid is a function
     // of the candidate set rather than of its arrangement.
@@ -220,20 +217,13 @@ pub(crate) fn select_medoid_with(
         let resampled: Vec<Vec<GpsPoint>> = (0..needed.len()).map(resample).collect();
         let trig: Vec<Vec<(f64, f64, f64)>> = resampled
             .iter()
-            .map(|pts| {
-                pts.iter()
-                    .map(|p| {
-                        let lat = p.latitude.to_radians();
-                        (lat, p.longitude.to_radians(), lat.cos())
-                    })
-                    .collect()
-            })
+            .map(|pts| matching::trig_points(pts))
             .collect();
         let slot: HashMap<usize, usize> = needed.iter().enumerate().map(|(k, &i)| (i, k)).collect();
         let amd = |&(pk, i, j): &(PairKey, usize, usize)| -> (PairKey, f64) {
             let (a, b) = (slot[&i], slot[&j]);
-            let a_to_b = amd_directed_pruned(&resampled[a], &trig[a], &resampled[b], &trig[b]);
-            let b_to_a = amd_directed_pruned(&resampled[b], &trig[b], &resampled[a], &trig[a]);
+            let a_to_b = matching::amd_directed(&resampled[a], &trig[a], &resampled[b], &trig[b]);
+            let b_to_a = matching::amd_directed(&resampled[b], &trig[b], &resampled[a], &trig[a]);
             (pk, (a_to_b + b_to_a) / 2.0)
         };
         #[cfg(feature = "parallel")]
@@ -290,44 +280,10 @@ pub(crate) fn compute_stability(
         return 0.0;
     }
     let amd = average_min_distance(trace, consensus);
-    if amd == f64::MAX {
+    if !amd.is_finite() {
         return 0.0;
     }
     (1.0 - (amd / proximity_threshold)).clamp(0.0, 1.0)
-}
-
-/// One direction of AMD with the haversine evaluated only for each point's
-/// winner: the distance is strictly monotone in the half-chord term, so the
-/// scan compares that cheap term (with per-point cached `cos lat`) and the
-/// full formula runs once per source point. Same value as the plain scan.
-fn amd_directed_pruned(
-    a: &[GpsPoint],
-    a_trig: &[(f64, f64, f64)],
-    b: &[GpsPoint],
-    b_trig: &[(f64, f64, f64)],
-) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return f64::INFINITY;
-    }
-    let total: f64 = a
-        .iter()
-        .zip(a_trig)
-        .map(|(p1, &(lat1, lng1, cos1))| {
-            let mut best_term = f64::INFINITY;
-            let mut best_j = 0usize;
-            for (j, &(lat2, lng2, cos2)) in b_trig.iter().enumerate() {
-                let sdlat = ((lat2 - lat1) * 0.5).sin();
-                let sdlng = ((lng2 - lng1) * 0.5).sin();
-                let term = sdlat * sdlat + cos1 * cos2 * sdlng * sdlng;
-                if term < best_term {
-                    best_term = term;
-                    best_j = j;
-                }
-            }
-            crate::geo_utils::haversine_distance(p1, &b[best_j])
-        })
-        .sum();
-    total / a.len() as f64
 }
 
 /// Average Minimum Distance between two polylines.
@@ -336,7 +292,7 @@ fn amd_directed_pruned(
 /// then delegates to `matching::average_min_distance` for the actual computation.
 pub(crate) fn average_min_distance(poly_a: &[GpsPoint], poly_b: &[GpsPoint]) -> f64 {
     if poly_a.is_empty() || poly_b.is_empty() {
-        return f64::MAX;
+        return f64::INFINITY;
     }
 
     // Resample both to same number of points for fair comparison
@@ -354,7 +310,6 @@ pub(crate) fn average_min_distance(poly_a: &[GpsPoint], poly_b: &[GpsPoint]) -> 
 #[cfg(all(test, feature = "synthetic"))]
 mod memo_tests {
     use super::*;
-    use crate::sections::overlap::FullTrackOverlap;
 
     const METRE_DEG: f64 = 1.0 / 111_000.0;
 
@@ -411,20 +366,11 @@ mod memo_tests {
                 .collect()
         }
 
-        /// The anchor-paired cluster over the first `count` passes.
-        fn cluster(&self, count: usize) -> OverlapCluster {
-            let full = |t: usize| (0, self.tracks[t].len());
-            OverlapCluster {
-                overlaps: (1..count)
-                    .map(|t| FullTrackOverlap {
-                        activity_a: self.ids[0].clone(),
-                        activity_b: self.ids[t].clone(),
-                        range_a: full(0),
-                        range_b: full(t),
-                    })
-                    .collect(),
-                activity_ids: self.ids[..count].iter().cloned().collect(),
-            }
+        /// The anchor-paired passes over the first `count` tracks.
+        fn passes(&self, count: usize) -> Vec<Pass<'_>> {
+            (0..count)
+                .map(|t| (self.ids[t].as_str(), 0, self.tracks[t].len()))
+                .collect()
         }
     }
 
@@ -439,7 +385,7 @@ mod memo_tests {
         let nums = ground.nums();
         let mut fresh = MedoidFresh::default();
         let (id, _) = select_medoid_with(
-            &ground.cluster(count),
+            &ground.passes(count),
             &track_map,
             Some(MedoidCtx { memo, nums: &nums }),
             &mut fresh,
@@ -456,7 +402,7 @@ mod memo_tests {
     }
 
     fn cold(ground: &Ground, count: usize) -> String {
-        select_medoid(&ground.cluster(count), &ground.track_map()).0
+        select_medoid(&ground.passes(count), &ground.track_map()).0
     }
 
     /// Scenario: a sampled candidate grows by one pass that sorts last, so
@@ -546,5 +492,19 @@ mod memo_tests {
         let (skewed, work) = pick(&ground, 3, &mut memo);
         assert_eq!(work, 0);
         assert_eq!(skewed, "loop002");
+    }
+}
+
+#[cfg(test)]
+mod empty_sentinel_tests {
+    use super::*;
+
+    #[test]
+    fn empty_input_is_infinite_and_scores_no_stability() {
+        let line = [GpsPoint::new(47.0, 8.0), GpsPoint::new(47.001, 8.0)];
+        assert_eq!(average_min_distance(&[], &line), f64::INFINITY);
+        assert_eq!(average_min_distance(&line, &[]), f64::INFINITY);
+        assert_eq!(compute_stability(&line, &[], 50.0), 0.0);
+        assert_eq!(compute_stability(&[], &line, 50.0), 0.0);
     }
 }

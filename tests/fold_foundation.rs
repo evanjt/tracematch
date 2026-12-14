@@ -209,9 +209,7 @@ fn assert_cached_tracks_naive_and_batch(
     cfg: &SectionConfig,
     label: &str,
 ) {
-    use tracematch::{
-        SectionEvidenceCache, SectionUpdatePolicy, detect_sections_incremental_cached_with_policy,
-    };
+    use tracematch::{DetectInput, SectionEvidenceCache, SectionUpdatePolicy, detect_fold};
 
     let mut pool: Vec<(String, Vec<GpsPoint>)> = Vec::with_capacity(tracks.len());
     let mut cache = SectionEvidenceCache::new();
@@ -222,16 +220,16 @@ fn assert_cached_tracks_naive_and_batch(
         pool.push((id.clone(), pts.clone()));
         let new_ids = [pool.last().unwrap().0.as_str()];
 
-        let cached = detect_sections_incremental_cached_with_policy(
+        let cached = detect_fold(
             &mut cache,
             &cached_cat,
-            &pool,
+            &DetectInput::new(&pool, sports),
             &new_ids,
-            &[],
-            sports,
             cfg,
             &SectionUpdatePolicy::default(),
-        );
+            None,
+        )
+        .unwrap();
         cached_cat = cached.catalogue;
 
         // Naive re-batches the whole pool: naive_cat is the batch by construction.
@@ -390,9 +388,7 @@ fn multi_cluster_library(n_clusters: usize, bucket_a: usize) -> (Tracks, HashMap
 /// of both shapes are in `benches/fold_cost.rs`.
 #[test]
 fn gate_cached_incremental_cost_is_flat() {
-    use tracematch::{
-        SectionEvidenceCache, SectionUpdatePolicy, detect_sections_incremental_cached_with_policy,
-    };
+    use tracematch::{DetectInput, SectionEvidenceCache, SectionUpdatePolicy, detect_fold};
 
     let cfg = SectionConfig::default();
     let n_clusters = 9;
@@ -406,16 +402,16 @@ fn gate_cached_incremental_cost_is_flat() {
         pool.push((id.clone(), pts.clone()));
         let new_ids = [id.as_str()];
         let before = cache.recompute_work();
-        let res = detect_sections_incremental_cached_with_policy(
+        let res = detect_fold(
             &mut cache,
             &cached_cat,
-            &pool,
+            &DetectInput::new(&pool, &sports),
             &new_ids,
-            &[],
-            &sports,
             &cfg,
             &SectionUpdatePolicy::default(),
-        );
+            None,
+        )
+        .unwrap();
         cached_cat = res.catalogue;
         let after = cache.recompute_work();
         let (clusters, members) = (after.0 - before.0, after.1 - before.1);
@@ -450,9 +446,7 @@ fn gate_cached_incremental_cost_is_flat() {
 /// are in `benches/fold_cost.rs`.
 #[test]
 fn gate_cached_cold_cache_cost_is_linear() {
-    use tracematch::{
-        SectionEvidenceCache, SectionUpdatePolicy, detect_sections_incremental_cached_with_policy,
-    };
+    use tracematch::{DetectInput, SectionEvidenceCache, SectionUpdatePolicy, detect_fold};
 
     let cfg = SectionConfig::default();
     let corpus = corpus_with_bucket_a(39);
@@ -463,16 +457,16 @@ fn gate_cached_cold_cache_cost_is_linear() {
         let prefix: Vec<(String, Vec<GpsPoint>)> = tracks[..n].to_vec();
         let new_ids: Vec<&str> = prefix.iter().map(|(id, _)| id.as_str()).collect();
         let mut cache = SectionEvidenceCache::new();
-        let _ = detect_sections_incremental_cached_with_policy(
+        let _ = detect_fold(
             &mut cache,
             &[],
-            &prefix,
+            &DetectInput::new(&prefix, &sports),
             &new_ids,
-            &[],
-            &sports,
             &cfg,
             &SectionUpdatePolicy::default(),
-        );
+            None,
+        )
+        .unwrap();
         let (clusters, members) = cache.recompute_work();
         let formed = cache.debug_summary().len();
         assert_eq!(
@@ -495,9 +489,7 @@ fn gate_cached_cold_cache_cost_is_linear() {
 /// and could not stand in for a clock.
 #[test]
 fn gate_fold_work_is_the_same_on_every_cold_fold() {
-    use tracematch::{
-        SectionEvidenceCache, SectionUpdatePolicy, detect_sections_incremental_cached_with_policy,
-    };
+    use tracematch::{DetectInput, SectionEvidenceCache, SectionUpdatePolicy, detect_fold};
 
     let cfg = SectionConfig::default();
     let corpus = corpus_with_bucket_a(39);
@@ -523,16 +515,16 @@ fn gate_fold_work_is_the_same_on_every_cold_fold() {
 
     let cold_work = || {
         let mut cache = SectionEvidenceCache::new();
-        let _ = detect_sections_incremental_cached_with_policy(
+        let _ = detect_fold(
             &mut cache,
             &[],
-            &tracks,
+            &DetectInput::new(&tracks, &sports),
             &new_ids,
-            &[],
-            &sports,
             &cfg,
             &SectionUpdatePolicy::default(),
-        );
+            None,
+        )
+        .unwrap();
         cache.fold_work()
     };
 
@@ -558,9 +550,7 @@ fn gate_fold_work_is_the_same_on_every_cold_fold() {
 /// the newcomer, and every member of a line that moved or is new.
 #[test]
 fn gate_warm_add_counts_only_tracks_a_line_has_not_seen() {
-    use tracematch::{
-        SectionEvidenceCache, SectionUpdatePolicy, detect_sections_incremental_cached_with_policy,
-    };
+    use tracematch::{DetectInput, SectionEvidenceCache, SectionUpdatePolicy, detect_fold};
 
     let cfg = SectionConfig::default();
     let corpus = corpus_with_bucket_a(39);
@@ -575,16 +565,16 @@ fn gate_warm_add_counts_only_tracks_a_line_has_not_seen() {
         pool.push((id.clone(), pts.clone()));
         let new_ids = [id.as_str()];
         let before = cache.fold_work().direction_tracks;
-        let res = detect_sections_incremental_cached_with_policy(
+        let res = detect_fold(
             &mut cache,
             &catalogue,
-            &pool,
+            &DetectInput::new(&pool, &sports),
             &new_ids,
-            &[],
-            &sports,
             &cfg,
             &SectionUpdatePolicy::default(),
-        );
+            None,
+        )
+        .unwrap();
         let counted = cache.fold_work().direction_tracks - before;
         let allowed: usize = res
             .catalogue
@@ -617,5 +607,59 @@ fn gate_warm_add_counts_only_tracks_a_line_has_not_seen() {
     assert!(
         compared > 0,
         "no add left a line in place with a member already counted, so the gate read nothing"
+    );
+}
+
+// ============================================================================
+// The two entry points over one input
+// ============================================================================
+
+/// Scenario: the batch and the fold read one `DetectInput`, dates included.
+/// Expected behaviour: `detect_sections` is the dateless, untuned batch; a
+/// fold from an empty cache over the whole pool lands on the same catalogue
+/// as the batch over that input.
+#[test]
+fn batch_and_fold_share_one_detect_input() {
+    use tracematch::{
+        DetectInput, SectionEvidenceCache, SectionUpdatePolicy, Tunables, detect_batch, detect_fold,
+    };
+
+    let corpus = reduced_corpus();
+    let tracks = corpus.tracks_through_e();
+    let sports = corpus.sport_map_through_e();
+    let cfg = SectionConfig::default();
+    let starts: HashMap<String, i64> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _))| (id.clone(), 1_700_000_000 + i as i64 * 86_400))
+        .collect();
+    let input = DetectInput::new(&tracks, &sports).with_start_epochs(&starts);
+
+    let batch = detect_batch(&input, &cfg, &Tunables::DEFAULT);
+    let plain = detect_sections(&tracks, &[], &sports, &cfg);
+    let plain_batch = detect_batch(
+        &DetectInput::new(&tracks, &sports),
+        &cfg,
+        &Tunables::DEFAULT,
+    );
+    assert_eq!(plain.len(), plain_batch.sections.len());
+
+    let new_ids: Vec<&str> = tracks.iter().map(|(id, _)| id.as_str()).collect();
+    let mut cache = SectionEvidenceCache::new();
+    let folded = detect_fold(
+        &mut cache,
+        &[],
+        &input,
+        &new_ids,
+        &cfg,
+        &SectionUpdatePolicy::default(),
+        None,
+    )
+    .expect("no observer, so nothing stops the fold");
+
+    let overlap = catalogue_overlap(&folded.catalogue, &batch.sections);
+    assert!(
+        overlap >= 0.95,
+        "fold over the input diverged from the batch: overlap {overlap:.3}"
     );
 }

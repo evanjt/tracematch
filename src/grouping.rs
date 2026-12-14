@@ -204,7 +204,7 @@ pub fn group_signatures_with_progress(
         .iter()
         .map(|s| RouteEndpointCells::for_signature(s, config.endpoint_threshold, cell_size))
         .collect();
-    let candidate_pairs = endpoint_grid_filtered_pairs(&endpoints);
+    let candidate_pairs = endpoint_grid_filtered_pairs(&endpoints, cell_size);
 
     let sig_map: HashMap<&str, &RouteSignature> = signatures
         .iter()
@@ -235,16 +235,8 @@ pub fn group_signatures_with_progress(
     for (idx, (i, j)) in candidate_pairs.into_iter().enumerate() {
         let sig1 = &signatures[i];
         let sig2 = &signatures[j];
-        if !distance_ratio_ok(sig1.total_distance, sig2.total_distance) {
+        if !pair_passes_gates(sig1, sig2, config) {
             // Still tick to keep the bar moving even on skipped pairs.
-            if (idx as u32 + 1).is_multiple_of(tick_interval) {
-                on_progress(GROUPING_PHASE_COMPARING, idx as u32 + 1, total_pairs);
-            }
-            continue;
-        }
-        if !endpoints_could_group(sig1, sig2, config)
-            || !geometry_allows_grouping(sig1, sig2, config)
-        {
             if (idx as u32 + 1).is_multiple_of(tick_interval) {
                 on_progress(GROUPING_PHASE_COMPARING, idx as u32 + 1, total_pairs);
             }
@@ -263,6 +255,14 @@ pub fn group_signatures_with_progress(
 
     let groups_map = uf.groups();
     build_route_groups(groups_map, &sig_map, config)
+}
+
+/// The cheap gates every grouping path applies before comparing two routes.
+/// One owner, so the sequential, parallel and incremental paths cannot drift.
+fn pair_passes_gates(sig1: &RouteSignature, sig2: &RouteSignature, config: &MatchConfig) -> bool {
+    distance_ratio_ok(sig1.total_distance, sig2.total_distance)
+        && endpoints_could_group(sig1, sig2, config)
+        && geometry_allows_grouping(sig1, sig2, config)
 }
 
 /// Group similar routes together and capture match info for each activity.
@@ -321,7 +321,7 @@ pub fn group_signatures_parallel(
         .iter()
         .map(|s| RouteEndpointCells::for_signature(s, config.endpoint_threshold, cell_size))
         .collect();
-    let candidate_pairs = endpoint_grid_filtered_pairs(&endpoints);
+    let candidate_pairs = endpoint_grid_filtered_pairs(&endpoints, cell_size);
 
     // Precompute resample + R-tree per signature (parallel). Avoids
     // rebuilding R-trees inside every pair comparison.
@@ -337,12 +337,7 @@ pub fn group_signatures_parallel(
             let sig1 = &signatures[i];
             let sig2 = &signatures[j];
 
-            if !distance_ratio_ok(sig1.total_distance, sig2.total_distance) {
-                return None;
-            }
-            if !endpoints_could_group(sig1, sig2, config)
-                || !geometry_allows_grouping(sig1, sig2, config)
-            {
+            if !pair_passes_gates(sig1, sig2, config) {
                 return None;
             }
 
@@ -464,7 +459,7 @@ pub fn group_incremental_with_matches(
         .iter()
         .map(|s| RouteEndpointCells::for_signature(s, config.endpoint_threshold, cell_size))
         .collect();
-    let candidate_pairs = endpoint_grid_filtered_pairs(&endpoints);
+    let candidate_pairs = endpoint_grid_filtered_pairs(&endpoints, cell_size);
 
     let sig_map: HashMap<&str, &RouteSignature> = all_signatures
         .iter()
@@ -519,12 +514,7 @@ pub fn group_incremental_with_matches(
                 return None;
             }
 
-            if !distance_ratio_ok(sig1.total_distance, sig2.total_distance) {
-                return None;
-            }
-            if !endpoints_could_group(sig1, sig2, config)
-                || !geometry_allows_grouping(sig1, sig2, config)
-            {
+            if !pair_passes_gates(sig1, sig2, config) {
                 return None;
             }
 
@@ -1283,7 +1273,7 @@ mod loop_pairing_tests {
             .iter()
             .map(|s| RouteEndpointCells::for_signature(s, config.endpoint_threshold, cell_size))
             .collect();
-        let filtered: HashSet<_> = endpoint_grid_filtered_pairs(&endpoints)
+        let filtered: HashSet<_> = endpoint_grid_filtered_pairs(&endpoints, cell_size)
             .into_iter()
             .collect();
         for i in 0..sigs.len() {

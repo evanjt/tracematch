@@ -122,6 +122,56 @@ pub fn distance_to_segment(point: &GpsPoint, a: &GpsPoint, b: &GpsPoint) -> f64 
     (cx * cx + cy * cy).sqrt()
 }
 
+/// Which of two equally near segments a projection reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineTie {
+    /// The first segment along the line.
+    Earliest,
+    /// The segment giving the least distance along, however late it comes.
+    LowestAlong,
+}
+
+/// The nearest point of `line` to `at`: its distance from `at` and how far
+/// along the line it lies, both in metres. `None` for a line under two points.
+///
+/// Planar within each segment, which is exact enough over the few hundred
+/// metres a segment spans. Nearness is compared in degrees, so equal gaps tie
+/// exactly, and `tie` says which of them wins.
+pub fn project_onto_line(line: &[GpsPoint], at: &GpsPoint, tie: LineTie) -> Option<(f64, f64)> {
+    const METRES_PER_DEGREE: f64 = 111_194.9;
+    let mut travelled = 0.0;
+    let mut best: Option<(f64, f64)> = None;
+    for pair in line.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let lon_scale = a.latitude.to_radians().cos().abs().max(0.01);
+        let (dx, dy) = (
+            (b.longitude - a.longitude) * lon_scale,
+            b.latitude - a.latitude,
+        );
+        let (tx, ty) = (
+            (at.longitude - a.longitude) * lon_scale,
+            at.latitude - a.latitude,
+        );
+        let length_sq = dx * dx + dy * dy;
+        let fraction = if length_sq > 0.0 {
+            ((tx * dx + ty * dy) / length_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let gap_sq = (tx - fraction * dx).powi(2) + (ty - fraction * dy).powi(2);
+        let length = haversine_distance(a, b);
+        let along = travelled + fraction * length;
+        let wins = best.is_none_or(|(gap, best_along)| {
+            gap_sq < gap || (tie == LineTie::LowestAlong && gap_sq == gap && along < best_along)
+        });
+        if wins {
+            best = Some((gap_sq, along));
+        }
+        travelled += length;
+    }
+    best.map(|(gap_sq, along)| (gap_sq.sqrt() * METRES_PER_DEGREE, along))
+}
+
 // =============================================================================
 // Bounding Box Functions
 // =============================================================================

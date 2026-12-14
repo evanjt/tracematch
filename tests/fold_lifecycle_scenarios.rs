@@ -19,8 +19,8 @@ mod shapes;
 use std::collections::HashMap;
 use tracematch::geo_utils::haversine_distance;
 use tracematch::{
-    FrequentSection, GpsPoint, SectionConfig, SectionEvidenceCache, SectionUpdatePolicy,
-    detect_sections, detect_sections_incremental_cached_with_policy,
+    DetectInput, FrequentSection, GpsPoint, SectionConfig, SectionEvidenceCache,
+    SectionUpdatePolicy, detect_fold, detect_sections,
 };
 
 /// Endpoints must agree this closely for two sections to count as the
@@ -115,16 +115,16 @@ fn replay(tracks: &[(String, Vec<GpsPoint>)], chunks: &[usize], label: &str) -> 
         next += take;
         let new_ids: Vec<&str> = arriving.iter().map(|s| s.as_str()).collect();
 
-        let result = detect_sections_incremental_cached_with_policy(
+        let result = detect_fold(
             &mut cache,
             &catalogue,
-            &pool,
+            &DetectInput::new(&pool, &sports),
             &new_ids,
-            &[],
-            &sports,
             &cfg,
             &SectionUpdatePolicy::default(),
-        );
+            None,
+        )
+        .unwrap();
         catalogue = result.catalogue;
 
         let batch = detect_sections(&pool, &[], &sports, &cfg);

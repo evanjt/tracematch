@@ -1,7 +1,7 @@
 //! Chronological one-at-a-time drip replay over a real GPX corpus.
 //!
 //! Answers the drip-vs-bulk skepticism empirically: feed activities in
-//! date order through [`tracematch::detect_sections_incremental_cached_with_policy`],
+//! date order through [`tracematch::DetectInput, detect_fold`],
 //! record each fold's added/dissolved/changed counts and the geometry
 //! deltas, then run one [`detect_sections`] batch over the same
 //! pool and compare the final catalogues on count, endpoints and length.
@@ -19,8 +19,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use tracematch::{
-    CandidateFate, CandidateSection, FrequentSection, GpsPoint, HysteresisParams, HysteresisState,
-    SectionConfig, SectionEvidenceCache, detect_sections_dated, detect_sections_incremental_dated,
+    CandidateFate, CandidateSection, DetectInput, FrequentSection, GpsPoint, HysteresisParams,
+    HysteresisState, SectionConfig, SectionEvidenceCache, detect_batch, detect_fold,
     geo_utils::haversine_distance,
     matching::{calculate_route_distance, resample_route},
     mutual_overlap,
@@ -463,17 +463,18 @@ fn main() {
         let new_ids = [act.id.as_str()];
 
         let t = Instant::now();
-        let res = detect_sections_incremental_dated(
+        let res = detect_fold(
             &mut cache,
             &catalogue,
-            &pool,
+            &DetectInput::new(&pool, &sport_types)
+                .with_seconds(&seconds)
+                .with_start_epochs(&pool_epochs),
             &new_ids,
-            &seconds,
-            &sport_types,
-            &pool_epochs,
             &config,
             &tracematch::SectionUpdatePolicy::default(),
-        );
+            None,
+        )
+        .unwrap();
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         step_ms.push(ms);
 
@@ -700,11 +701,10 @@ fn main() {
     println!("\n== bulk batch over the same pool ==");
     let seconds: Vec<&[f64]> = secs_owned.iter().map(|s| s.as_slice()).collect();
     let t_batch = Instant::now();
-    let batch = detect_sections_dated(
-        &pool,
-        &seconds,
-        &sport_types,
-        &pool_epochs,
+    let batch = detect_batch(
+        &DetectInput::new(&pool, &sport_types)
+            .with_seconds(&seconds)
+            .with_start_epochs(&pool_epochs),
         &config,
         &tracematch::Tunables::DEFAULT,
     )

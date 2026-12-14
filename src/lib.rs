@@ -5,7 +5,7 @@
 //! This library provides:
 //! - GPS route matching using Average Minimum Distance (AMD)
 //! - Route grouping and clustering algorithms
-//! - Frequent section detection (multi-scale)
+//! - Frequent section detection
 //! - Parallel processing for batch operations
 //!
 //! ## Features
@@ -80,15 +80,13 @@ pub mod scenarios;
 pub use sections::FoldWork;
 pub use sections::{
     BoundaryReason, BoundaryRecord, CandidateFate, CandidateResolution, CandidateSection, Decision,
-    Detection, FoldStopped, FrequentSection, HysteresisParams, HysteresisState, IdentityParams,
-    IdentityPlan, IncrementalResult, PendingChange, PreparedLine, PriorSection, RetireReason,
-    Retirement, ScaleName, SectionConfig, SectionEvidenceCache, SectionGeometryChange,
-    SectionMergedAway, SectionPortion, SectionUpdatePolicy, StepOutcome, Tunables,
-    confirmed_lift_spans_tuned, detect_sections, detect_sections_dated, detect_sections_explained,
-    detect_sections_incremental, detect_sections_incremental_cached_with_policy,
-    detect_sections_incremental_dated, detect_sections_incremental_observed, detect_sections_tuned,
-    dominant_sport, earth_cell, find_all_track_portions, lift_spans, lift_spans_tuned,
-    line_match_cell_m, mutual_overlap, plan_identity, plan_identity_tuned,
+    DetectInput, Detection, FoldStopped, FrequentSection, HysteresisParams, HysteresisState,
+    IdentityParams, IdentityPlan, IncrementalResult, PendingChange, PreparedLine, PriorSection,
+    RetireReason, Retirement, ScaleName, SectionConfig, SectionEvidenceCache,
+    SectionGeometryChange, SectionMergedAway, SectionPortion, SectionUpdatePolicy, StepOutcome,
+    Tunables, confirmed_lift_spans_tuned, detect_batch, detect_fold, detect_sections,
+    detect_sections_incremental, dominant_sport, earth_cell, find_all_track_portions, lift_spans,
+    lift_spans_tuned, line_match_cell_m, mutual_overlap, plan_identity, plan_identity_tuned,
     required_visits_for_length, section_heart, self_pass_penalty, shares_ground, track_portions,
 };
 pub use sections::{
@@ -367,13 +365,6 @@ impl RouteSignature {
             bounds,
             center,
         })
-    }
-
-    /// Compare this signature against another using the given config.
-    ///
-    /// Convenience wrapper around [`compare_routes`].
-    pub fn compare_to(&self, other: &RouteSignature, config: &MatchConfig) -> Option<MatchResult> {
-        crate::matching::compare_routes(self, other, config)
     }
 }
 

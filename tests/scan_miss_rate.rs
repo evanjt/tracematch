@@ -180,17 +180,18 @@ fn measure(name: &str, c: &Corpus, out_dir: &PathBuf) -> Vec<Offer> {
     let config = SectionConfig::default();
     let all_ids: Vec<&str> = c.tracks.iter().map(|(id, _)| id.as_str()).collect();
     let t = std::time::Instant::now();
-    let result = tracematch::sections::detect_sections_incremental_dated(
+    let result = tracematch::sections::detect_fold(
         &mut SectionEvidenceCache::new(),
         &[],
-        &c.tracks,
+        &tracematch::sections::DetectInput::new(&c.tracks, &c.sports)
+            .with_seconds(&bitwise::seconds_view(&c.tracks, c))
+            .with_start_epochs(&c.starts),
         &all_ids,
-        &bitwise::seconds_view(&c.tracks, c),
-        &c.sports,
-        &c.starts,
         &config,
         &tracematch::SectionUpdatePolicy::default(),
-    );
+        None,
+    )
+    .unwrap();
     let catalogue = result.catalogue;
     // Every clip or trim the fold recorded against a section, by id.
     let mut clips: HashMap<String, Vec<String>> = HashMap::new();

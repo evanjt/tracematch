@@ -31,9 +31,8 @@ use std::collections::BTreeSet;
 
 use tracematch::scenarios::{LifecycleConfig, LifecycleCorpus};
 use tracematch::{
-    CandidateSection, FrequentSection, GpsPoint, HysteresisState, SectionConfig,
-    SectionEvidenceCache, SectionUpdatePolicy, detect_sections_incremental_cached_with_policy,
-    shares_ground,
+    CandidateSection, DetectInput, FrequentSection, GpsPoint, HysteresisState, SectionConfig,
+    SectionEvidenceCache, SectionUpdatePolicy, detect_fold, shares_ground,
 };
 
 // ============================================================================
@@ -161,16 +160,16 @@ fn drip_measure(corpus: &LifecycleCorpus) -> MeasureRun {
         let new_ids = [pool.last().unwrap().0.as_str()];
 
         // Raw batch catalogue for this pool (the batch truth the fold damps).
-        let result = detect_sections_incremental_cached_with_policy(
+        let result = detect_fold(
             &mut cache,
             &cached_cat,
-            &pool,
+            &DetectInput::new(&pool, &sports),
             &new_ids,
-            &[],
-            &sports,
             &cfg,
             &SectionUpdatePolicy::default(),
-        );
+            None,
+        )
+        .unwrap();
         cached_cat = result.catalogue;
 
         // Fold the raw catalogue through identity + hysteresis.
