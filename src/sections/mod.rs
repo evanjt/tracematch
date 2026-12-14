@@ -78,54 +78,6 @@ pub use unified::{
     required_visits_for_length, same_traffic_share, self_pass_penalty,
 };
 
-/// Scale name for multi-scale section detection
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[derive(Default)]
-pub enum ScaleName {
-    Short,
-    #[default]
-    Medium,
-    Long,
-    ExtraLong,
-    UltraLong,
-    Optimized,
-}
-
-impl ScaleName {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ScaleName::Short => "short",
-            ScaleName::Medium => "medium",
-            ScaleName::Long => "long",
-            ScaleName::ExtraLong => "extra_long",
-            ScaleName::UltraLong => "ultra_long",
-            ScaleName::Optimized => "optimized",
-        }
-    }
-}
-
-impl std::fmt::Display for ScaleName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for ScaleName {
-    type Err = std::convert::Infallible;
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "short" => Ok(ScaleName::Short),
-            "medium" => Ok(ScaleName::Medium),
-            "long" => Ok(ScaleName::Long),
-            "extra_long" | "extralong" => Ok(ScaleName::ExtraLong),
-            "ultra_long" | "ultralong" => Ok(ScaleName::UltraLong),
-            "optimized" => Ok(ScaleName::Optimized),
-            _ => Ok(ScaleName::Medium),
-        }
-    }
-}
-
 /// Configuration for section detection
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -247,8 +199,8 @@ pub struct FrequentSection {
     /// Used for detecting high-traffic portions that should become separate sections
     #[serde(alias = "point_density")]
     pub point_density: Vec<u32>,
-    /// Scale at which this section was detected
-    pub scale: Option<ScaleName>,
+    /// Scale at which this section was detected, carried as stored
+    pub scale: Option<String>,
 
     /// Whether this section was user-defined (prevents automatic updates)
     #[serde(alias = "is_user_defined")]
@@ -756,14 +708,59 @@ mod process_cluster_tests {
 }
 
 #[cfg(test)]
-mod scale_name_tests {
+mod scale_tests {
     use super::*;
 
+    fn frequent_section() -> FrequentSection {
+        FrequentSection {
+            id: "s".to_string(),
+            name: None,
+            sport_type: "Run".to_string(),
+            polyline: Vec::new(),
+            representative_activity_id: "a".to_string(),
+            representative_range: None,
+            representative_reversed: false,
+            activity_ids: vec!["a".to_string()],
+            activity_portions: Vec::new(),
+            visit_count: 1,
+            distance_meters: 0.0,
+            activity_traces: HashMap::new(),
+            confidence: 1.0,
+            observation_count: 1,
+            average_spread: 0.0,
+            point_density: Vec::new(),
+            scale: None,
+            is_user_defined: false,
+            stability: 1.0,
+            elevation_gain_m: None,
+            avg_grade_percent: None,
+            version: 1,
+            updated_at: None,
+            created_at: None,
+            enrichment: Default::default(),
+            rank: None,
+        }
+    }
+
+    /// Scenario: a section stored by another build names a scale this build
+    /// does not list. Expected behaviour: the name comes back as stored, not
+    /// mapped to a known scale or refused on read.
     #[test]
-    fn from_str_never_fails() {
-        let Ok(unknown) = "nonsense".parse::<ScaleName>();
-        assert_eq!(unknown, ScaleName::Medium);
-        let Ok(long) = "Extra_Long".parse::<ScaleName>();
-        assert_eq!(long, ScaleName::ExtraLong);
+    fn unlisted_scale_name_round_trips_as_stored() {
+        let mut json = serde_json::to_value(frequent_section()).unwrap();
+        json["scale"] = "legacy_band".into();
+        let section: FrequentSection = serde_json::from_value(json).unwrap();
+        let again = serde_json::to_value(&section).unwrap();
+        assert_eq!(again["scale"], "legacy_band");
+    }
+
+    #[test]
+    fn absent_scale_round_trips_as_null() {
+        let json = serde_json::to_value(frequent_section()).unwrap();
+        let section: FrequentSection = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            serde_json::to_value(&section).unwrap()["scale"],
+            serde_json::Value::Null
+        );
     }
 }
