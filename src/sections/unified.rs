@@ -9287,7 +9287,7 @@ struct LeafMemos {
     /// is decided per rebuild over the present membership, from `rescues`.
     lift_candidates: LiftMemo,
     /// Per lift candidate span, what the cross-track descent rescue has found
-    /// so far (see [`RescueVerdict`]), keyed by the interned track and the
+    /// so far (see `RescueVerdict`), keyed by the interned track and the
     /// span. Each pairwise test is pure in the two tracks' points, so a fold
     /// that adds one ride tests the old spans against the newcomer only.
     #[serde(default)]
