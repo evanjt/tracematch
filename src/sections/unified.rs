@@ -3651,13 +3651,45 @@ impl RunReach {
 /// check against a grid rather than every line point.
 const STATION_M: f64 = GROUND_TOL_M / 5.0;
 
+/// What the selection backoff does with a candidate whose longest
+/// unrepresented run is `run_m` of a `probe_m` probe.
+#[derive(Debug, PartialEq, Eq)]
+enum RunChoice {
+    /// The run is a section on its own: cut the candidate to it.
+    Trim,
+    /// The run is all the line owes but not a section length: the
+    /// whole candidate stands, its overlap with the neighbour kept.
+    KeepWhole,
+    /// Too little fresh ground: the candidate backs off.
+    BackOff,
+}
+
+fn run_choice(run_m: f64, probe_m: f64, min_len: f64) -> RunChoice {
+    if run_m >= min_len {
+        RunChoice::Trim
+    } else if run_m >= owed_fresh_m(probe_m, min_len) {
+        RunChoice::KeepWhole
+    } else {
+        RunChoice::BackOff
+    }
+}
+
+/// The unrepresented travel a line of `line_m` owes to stand beside
+/// accepted ground. A line shorter than twice the minimum owes only the
+/// larger share of itself, so a short line that is mostly its own ground
+/// is not a duplicate because one end meets a neighbour. The one bar
+/// both the trim and the render check hold a line to.
+fn owed_fresh_m(line_m: f64, min_len: f64) -> f64 {
+    min_len.min(line_m / 2.0)
+}
+
 /// Whether a rendered line is a duplicate of ground already accepted: it
 /// touches that ground and adds less unrepresented travel than a section
 /// needs. A line shorter than twice the minimum owes only the larger
 /// share of itself, so a short line that is mostly its own ground is not
 /// a duplicate because one end meets a neighbour.
 fn render_is_duplicate(touches_accepted: bool, fresh_m: f64, render_m: f64, min_len: f64) -> bool {
-    touches_accepted && fresh_m < min_len.min(render_m / 2.0)
+    touches_accepted && fresh_m < owed_fresh_m(render_m, min_len)
 }
 
 /// Whether [`line_stations`] walks `line` from its last point. The walk
@@ -6642,7 +6674,13 @@ fn detect_for_cluster_with_grid(
                         .partial_cmp(&(cum[e1 - 1] - cum[s1]))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .filter(|&(s, e)| cum[e - 1] - cum[s] >= config.min_section_length);
+                .and_then(|(s, e)| {
+                    match run_choice(cum[e - 1] - cum[s], acc, config.min_section_length) {
+                        RunChoice::Trim => Some((s, e)),
+                        RunChoice::KeepWhole => Some((0, probe.len())),
+                        RunChoice::BackOff => None,
+                    }
+                });
             let Some((rs, re)) = kept else {
                 let mid = probe[probe.len() / 2];
                 records.push(BoundaryRecord {

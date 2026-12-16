@@ -16,6 +16,22 @@ fn a_long_line_is_held_to_the_fixed_minimum() {
 }
 
 #[test]
+fn a_probe_whose_run_is_what_a_line_owes_stands_whole() {
+    // 223 m probe, head on a neighbour's mouth, 147 m fresh: a trim to the
+    // run would be under the floor, backing off would drop ground the
+    // render check would keep.
+    assert_eq!(run_choice(147.0, 223.0, 150.0), RunChoice::KeepWhole);
+    assert_eq!(run_choice(150.0, 223.0, 150.0), RunChoice::Trim);
+    assert_eq!(run_choice(100.0, 223.0, 150.0), RunChoice::BackOff);
+    assert_eq!(run_choice(0.0, 223.0, 150.0), RunChoice::BackOff);
+}
+
+#[test]
+fn a_long_probe_owes_the_fixed_minimum_as_a_run() {
+    assert_eq!(run_choice(149.0, 900.0, 150.0), RunChoice::BackOff);
+}
+
+#[test]
 fn a_line_touching_nothing_is_never_a_duplicate() {
     assert!(!render_is_duplicate(false, 0.0, 184.0, 150.0));
 }
