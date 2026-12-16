@@ -66,7 +66,11 @@ const NOT_TUNABLES: [&str; 11] = [
 
 #[test]
 fn every_free_numeric_const_cites_its_derivation() {
-    let end = SOURCE.find("#[cfg(test)]").expect("test module");
+    // A test-only item can sit anywhere in the file. The test modules close it.
+    let end = SOURCE
+        .find("#[cfg(test)]\n#[path")
+        .or_else(|| SOURCE.find("#[cfg(test)]\nmod "))
+        .expect("test module");
     let lines: Vec<&str> = SOURCE[..end].lines().collect();
     let mut seen = 0;
     let mut bare: Vec<String> = Vec::new();
