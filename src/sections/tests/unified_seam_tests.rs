@@ -231,9 +231,11 @@ fn chain_alignment_never_cuts_a_section_under_the_minimum() {
         &mut sections,
         &portions,
         &tracks,
-        50.0,
-        0.25,
-        150.0,
+        AlignScale {
+            cell_size: 50.0,
+            divergence: 0.25,
+            min_len: 150.0,
+        },
         &tun,
         &mut LeafMemos::default(),
     );

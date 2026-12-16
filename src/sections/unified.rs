@@ -5544,6 +5544,16 @@ fn holds_minimum(pts: &[GpsPoint], s: usize, e: usize, min_len: f64) -> bool {
     crate::matching::calculate_route_distance(&pts[s..e.min(pts.len())]) >= min_len
 }
 
+/// The scale a chain alignment is judged at: the grid cell, the
+/// divergence share a cover may differ by, and the minimum section length
+/// a re-cut must keep.
+#[derive(Clone, Copy)]
+struct AlignScale {
+    cell_size: f64,
+    divergence: f64,
+    min_len: f64,
+}
+
 /// Rule 5 corollary: sections that tile one physical line prefer
 /// geometry cut from ONE covering activity, so a chain renders as
 /// consecutive ranges of a single real trace and its joints meet on a
@@ -5563,12 +5573,15 @@ fn unify_chain_references(
     sections: &mut [FrequentSection],
     portions: &[Vec<Portion>],
     sport_tracks: &[(&str, &[GpsPoint])],
-    cell_size: f64,
-    divergence: f64,
-    min_len: f64,
+    scale: AlignScale,
     tun: &Tunables,
     leaves: &mut LeafMemos,
 ) -> Vec<Realigned> {
+    let AlignScale {
+        cell_size,
+        divergence,
+        min_len,
+    } = scale;
     let n = sections.len();
     if n < 2 {
         return Vec::new();
@@ -8029,9 +8042,11 @@ fn detect_for_cluster_with_grid(
         &mut sections,
         &emitted_portions,
         sport_tracks,
-        cell_size,
-        divergence,
-        config.min_section_length,
+        AlignScale {
+            cell_size,
+            divergence,
+            min_len: config.min_section_length,
+        },
         tun,
         leaves,
     );
