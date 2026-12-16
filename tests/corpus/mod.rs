@@ -263,21 +263,21 @@ mod tests {
     const GPX: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <gpx version="1.1" creator="tracematch" xmlns="http://www.topografix.com/GPX/1/1">
   <metadata>
-    <name>Morning Run</name>
-    <time>2025-12-19T06:23:01</time>
+    <name>Test track</name>
+    <time>2020-01-01T08:00:00</time>
   </metadata>
   <trk>
     <trkseg>
-      <trkpt lat="-33.739803" lon="151.005000">
-        <ele>120.8</ele>
+      <trkpt lat="46.000000" lon="7.000000">
+        <ele>500.0</ele>
         <time>1970-01-01T00:00:00+00:00</time>
       </trkpt>
-      <trkpt lat="-33.739800" lon="151.004990">
-        <ele>121.0</ele>
+      <trkpt lat="46.000010" lon="7.000010">
+        <ele>500.2</ele>
         <time>1970-01-01T00:00:04+00:00</time>
       </trkpt>
-      <trkpt lat="-33.739796" lon="151.004980">
-        <ele>121.4</ele>
+      <trkpt lat="46.000020" lon="7.000020">
+        <ele>500.6</ele>
         <time>1970-01-01T00:01:07+00:00</time>
       </trkpt>
     </trkseg>
@@ -298,7 +298,7 @@ mod tests {
         assert_eq!(points.len(), 3);
         assert_eq!(
             points.iter().map(|p| p.elevation).collect::<Vec<_>>(),
-            vec![Some(120.8), Some(121.0), Some(121.4)],
+            vec![Some(500.0), Some(500.2), Some(500.6)],
             "the veto needs two elevated points before it looks at anything else"
         );
         assert_eq!(
