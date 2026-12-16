@@ -5538,6 +5538,12 @@ struct Realigned {
     representative_range: Option<(u32, u32)>,
 }
 
+/// Whether the re-cut `pts[s..e]` is still at least `min_len` long. A
+/// section is created at the minimum, so no later re-cut may leave it under.
+fn holds_minimum(pts: &[GpsPoint], s: usize, e: usize, min_len: f64) -> bool {
+    crate::matching::calculate_route_distance(&pts[s..e.min(pts.len())]) >= min_len
+}
+
 /// Rule 5 corollary: sections that tile one physical line prefer
 /// geometry cut from ONE covering activity, so a chain renders as
 /// consecutive ranges of a single real trace and its joints meet on a
@@ -5559,6 +5565,7 @@ fn unify_chain_references(
     sport_tracks: &[(&str, &[GpsPoint])],
     cell_size: f64,
     divergence: f64,
+    min_len: f64,
     tun: &Tunables,
     leaves: &mut LeafMemos,
 ) -> Vec<Realigned> {
@@ -5843,6 +5850,11 @@ fn unify_chain_references(
         if !keeps_closure(ma, sa, mid + 1) || !keeps_closure(mb, mid, eb) {
             continue;
         }
+        // The snap trades ground between the pair, so it must not take
+        // either line under the minimum a section is created at.
+        if !holds_minimum(pts, sa, mid + 1, min_len) || !holds_minimum(pts, mid, eb, min_len) {
+            continue;
+        }
         chosen.insert(ma, (ti, sa, mid + 1));
         chosen.insert(mb, (ti, mid, eb));
     }
@@ -5853,7 +5865,7 @@ fn unify_chain_references(
     for (&m, &(t, s, e)) in &chosen {
         let pts = sport_tracks[t].1;
         let e = e.min(pts.len());
-        if e < s + 2 {
+        if e < s + 2 || !holds_minimum(pts, s, e, min_len) {
             continue;
         }
         realigned.push(Realigned {
@@ -8019,6 +8031,7 @@ fn detect_for_cluster_with_grid(
         sport_tracks,
         cell_size,
         divergence,
+        config.min_section_length,
         tun,
         leaves,
     );

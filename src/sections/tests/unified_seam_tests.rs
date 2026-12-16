@@ -209,3 +209,40 @@ fn parallel_streets_are_never_touched() {
     assert_eq!(sections[0].polyline.len(), a.len());
     assert_eq!(sections[1].polyline.len(), b.len());
 }
+
+/// Scenario: one track carries two sections whose cuts overlap by
+/// 70 m. The first is 160 m, the second 500 m, and the minimum is 150.
+/// Expected behaviour: the joint snap would move the first's end back
+/// to the overlap's midpoint and leave it 130 m, so the alignment
+/// leaves both lines as they were counted.
+#[test]
+fn chain_alignment_never_cuts_a_section_under_the_minimum() {
+    let track: Vec<GpsPoint> = (0..100)
+        .map(|i| GpsPoint::new(46.0 + i as f64 * 10.0 / 111_320.0, 7.0))
+        .collect();
+    let mut sections = vec![
+        sec("s_a", 5, track[0..17].to_vec()),
+        sec("s_b", 5, track[10..60].to_vec()),
+    ];
+    let portions: Vec<Vec<Portion>> = vec![vec![(0, 0, 17, 160.0)], vec![(0, 10, 60, 500.0)]];
+    let tracks = [("t", track.as_slice())];
+    let tun = Tunables::DEFAULT;
+    let _ = unify_chain_references(
+        &mut sections,
+        &portions,
+        &tracks,
+        50.0,
+        0.25,
+        150.0,
+        &tun,
+        &mut LeafMemos::default(),
+    );
+    for s in &sections {
+        assert!(
+            s.distance_meters >= 150.0,
+            "{} was cut to {:.1} m",
+            s.id,
+            s.distance_meters
+        );
+    }
+}

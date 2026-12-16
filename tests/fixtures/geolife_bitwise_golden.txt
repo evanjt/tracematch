@@ -1,3 +1,4 @@
+# rebased 2026-12-16, the chain alignment no longer re-cuts a section under the minimum length, which moves A, the adds from 11 and C and leaves B_cold unchanged; 17 to 17 cold sections, none added or dropped, GeoLife people 020, 085 and 128 hold no section under 150 m; private corpus 282 to 282 sections, one line redrawn from 143 to 160 m
 # rebased 2026-12-06, a pass whose ends sit a quarter of the line apart is flagged by its net travel, which turns two misflagged portion rows and moves A, B_cold, the adds and C; 17 to 17 cold sections, none added, dropped, redrawn, reversed or changed in length, no visit count moves; private corpus 281 to 281, one line reversed to face its passes, 18 portion rows turn; deterministic at 1, 8 and default threads; peak heap 15.2 to 17.8 MB over five runs against 16.3 MB recorded, so every cost line is kept
 # rebased 2026-12-04, 69d484b keeps pooled ground beside drawn lines, which moves B_cold and 11 of 20 adds and leaves A and C unchanged; full GeoLife lab 108 to 108 sections with 1 redrawn from 203 to 213 m; B_cold 21 to 21 lines with 3 redrawn, 1 dropped and 1 added, 43 of 398 lines touched over the incremental states; 239194c and e7b6631 move nothing here; deterministic at 1, 8 and default threads; render tests up 0.4 per cent, single-thread peak heap up 1.6 per cent
 # rebased 2026-11-24, 5178530 keeps a corridor node shared between a hairpin pass and ordinary rides and ranks a tied first as second, which moves the B_cold, add and bulk digests and leaves A unchanged; 105 to 109 section lines over the corpus with 8 dropped or redrawn and 12 added, costs within 1%
@@ -12,8 +13,8 @@
 # rebased 2026-10-18, 0e4d8ce keeps redrawn sections to the visit-day minimum and 48fe86a moves the incremental states only
 # rebased 2026-10-07, 3030f0c ends a section pass at its last on-section point; 148 to 148 sections, none changed; costs within 10%
 L 0 0
-A 0d5a2971132a88d0
-E_A d796148973ad7f03
+A aa88e50e4ec54ee5
+E_A c8bc3447daf1df58
 B_cold 54db93139b7282b9
 E_B_cold 6ceb16c7c3efa66e
 B_add_01 d79ec03076d50f11
@@ -36,30 +37,30 @@ B_add_09 50dc5d25586f17d7
 E_B_add_09 ec161c26f3c027f6
 B_add_10 350f2fd8af8bbc5e
 E_B_add_10 ec161c26f3c027f6
-B_add_11 3b626a3ae1f84499
-E_B_add_11 569d7ccbbbcd91d5
-B_add_12 3829994252a4eb99
-E_B_add_12 49ac9a13430c8c9d
-B_add_13 b726726fe8ce55b9
-E_B_add_13 bbbb54675d20460c
-B_add_14 23adceb5b5898b9d
-E_B_add_14 c25079ad7bf95f79
-B_add_15 20afc6eb12c53f7c
-E_B_add_15 c8bb73f5adf9802f
-B_add_16 79d4c4b35922067f
-E_B_add_16 c8bb73f5adf9802f
-B_add_17 c417c293544daa89
-E_B_add_17 c8bb73f5adf9802f
-B_add_18 0fd2eacca379d05f
-E_B_add_18 55faf587eccd2523
-B_add_19 9588b20fa716d038
-E_B_add_19 55faf587eccd2523
-B_add_20 0d5a2971132a88d0
-E_B_add_20 d796148973ad7f03
-C 0d5a2971132a88d0
-E_C d796148973ad7f03
+B_add_11 d94cd7272f286fa8
+E_B_add_11 f3da106d4bfa366a
+B_add_12 942cd608784e62fc
+E_B_add_12 0724544c0b9703d2
+B_add_13 6de57dece6cf6490
+E_B_add_13 e53b1e0de079210f
+B_add_14 fb973b875aafb88c
+E_B_add_14 895d3788a87dc336
+B_add_15 2da2e60e140a764d
+E_B_add_15 810544f667b905cc
+B_add_16 59813e82cfda09ba
+E_B_add_16 810544f667b905cc
+B_add_17 a024f4868437cf18
+E_B_add_17 810544f667b905cc
+B_add_18 ff585569b7e7a73e
+E_B_add_18 1f9f4fe7c1174038
+B_add_19 b6ef528646a20cfd
+E_B_add_19 1f9f4fe7c1174038
+B_add_20 aa88e50e4ec54ee5
+E_B_add_20 c8bc3447daf1df58
+C aa88e50e4ec54ee5
+E_C c8bc3447daf1df58
 perf_cold_recomputes_work 1
 perf_cold_members_work 120
 perf_cold_rescue_matches_work 0
 perf_cold_render_tests_work 11310775
-perf_peak_bytes 16305607
+perf_peak_bytes 17087346
