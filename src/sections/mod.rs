@@ -70,11 +70,13 @@ pub use naming::{
 #[doc(hidden)]
 pub use unified::FoldWork;
 pub use unified::{
-    BoundaryReason, BoundaryRecord, CLUSTER_GAP_M, ClusterFootprint, DetectInput, Detection,
-    FoldStopped, IncrementalResult, POOLED_SPORT, SectionEvidenceCache, SectionGeometryChange,
-    SectionMergedAway, SectionUpdatePolicy, Tunables, bbox_of, clamped_divergence,
-    cluster_cell_size, clusters_touched_by, confirmed_lift_spans_tuned, detect_batch, detect_fold,
-    detect_sections, detect_sections_incremental, lift_spans, lift_spans_tuned, pool_for_fold,
+    BoundaryReason, BoundaryRecord, CLUSTER_GAP_M, ClusterFootprint, ClusterProjection,
+    DetectInput, DetectRuntime, Detection, FoldStopped, IncrementalResult, LIGHT_POOL_REACH_M,
+    LightRuntime, POOL_POINT_BYTES, POOLED_SPORT, PoolDetection, PoolRefused, PoolTrack,
+    SectionEvidenceCache, SectionGeometryChange, SectionMergedAway, SectionUpdatePolicy, Tunables,
+    bbox_of, clamped_divergence, cluster_cell_size, cluster_projection_lat, clusters_touched_by,
+    confirmed_lift_spans_tuned, detect_batch, detect_fold, detect_over_pool, detect_sections,
+    detect_sections_incremental, lift_spans, lift_spans_tuned, pool_for_fold,
     required_visits_for_length, same_traffic_share, self_pass_penalty,
 };
 

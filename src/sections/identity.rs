@@ -111,25 +111,82 @@ pub fn resample_by_arc(line: &[GpsPoint], step_m: f64) -> Vec<GpsPoint> {
         return line.to_vec();
     }
     let mut out = vec![line[0]];
-    let mut next_at = step_m;
-    let mut run = 0.0;
-    for w in line.windows(2) {
-        let d = haversine_distance(&w[0], &w[1]);
-        while d > 0.0 && run + d >= next_at {
-            let t = (next_at - run) / d;
-            out.push(GpsPoint::new(
-                w[0].latitude + (w[1].latitude - w[0].latitude) * t,
-                w[0].longitude + (w[1].longitude - w[0].longitude) * t,
-            ));
-            next_at += step_m;
-        }
-        run += d;
-    }
+    arc_stations(line, step_m, |i, t| out.push(between(line, i, t)));
     let last = line[line.len() - 1];
     if out.last() != Some(&last) {
         out.push(last);
     }
     out
+}
+
+/// [`resample_by_arc`] with the per-point seconds carried along: the same
+/// points, and beside them the time at each, interpolated as the point is.
+/// Seconds that do not run parallel to `line` come back empty, which is how a
+/// detect input says a track has no time stream.
+pub(crate) fn resample_by_arc_timed(
+    line: &[GpsPoint],
+    seconds: &[f64],
+    step_m: f64,
+) -> (Vec<GpsPoint>, Vec<f64>) {
+    if seconds.len() != line.len() {
+        return (resample_by_arc(line, step_m), Vec::new());
+    }
+    if line.len() < 2 || step_m <= 0.0 {
+        return (line.to_vec(), seconds.to_vec());
+    }
+    let mut points = vec![line[0]];
+    let mut secs = vec![seconds[0]];
+    arc_stations(line, step_m, |i, t| {
+        points.push(between(line, i, t));
+        secs.push(seconds[i] + (seconds[i + 1] - seconds[i]) * t);
+    });
+    let last = line.len() - 1;
+    if points.last() != Some(&line[last]) {
+        points.push(line[last]);
+        secs.push(seconds[last]);
+    }
+    (points, secs)
+}
+
+/// How many points [`resample_by_arc`] returns for `line`, counted without
+/// building them, so a caller can refuse a line before it pays for one.
+pub(crate) fn resampled_len(line: &[GpsPoint], step_m: f64) -> usize {
+    if line.len() < 2 || step_m <= 0.0 {
+        return line.len();
+    }
+    let mut stations = 0;
+    let mut tail = None;
+    arc_stations(line, step_m, |i, t| {
+        stations += 1;
+        tail = Some((i, t));
+    });
+    let end = tail.map_or(line[0], |(i, t)| between(line, i, t));
+    1 + stations + usize::from(end != line[line.len() - 1])
+}
+
+/// Walks `line` at equal arc-length steps of `step_m` and calls `at(i, t)` for
+/// each station, which lies the fraction `t` of the way from `line[i]` to
+/// `line[i + 1]`. The first vertex is not a station. `step_m` is positive.
+fn arc_stations(line: &[GpsPoint], step_m: f64, mut at: impl FnMut(usize, f64)) {
+    let mut next_at = step_m;
+    let mut run = 0.0;
+    for (i, w) in line.windows(2).enumerate() {
+        let d = haversine_distance(&w[0], &w[1]);
+        while d > 0.0 && run + d >= next_at {
+            at(i, (next_at - run) / d);
+            next_at += step_m;
+        }
+        run += d;
+    }
+}
+
+/// The point the fraction `t` of the way from `line[i]` to `line[i + 1]`.
+fn between(line: &[GpsPoint], i: usize, t: f64) -> GpsPoint {
+    let (a, b) = (&line[i], &line[i + 1]);
+    GpsPoint::new(
+        a.latitude + (b.latitude - a.latitude) * t,
+        a.longitude + (b.longitude - a.longitude) * t,
+    )
 }
 
 /// Fraction of the length of `samples` within `tol_m` of any point on `line`

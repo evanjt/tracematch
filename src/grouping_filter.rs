@@ -35,6 +35,7 @@
 //! the other's path, so the widened footprints overlap and it is emitted.
 
 use crate::geo_utils::haversine_distance;
+use crate::grouping::MemberOutline;
 use crate::{Bounds, GpsPoint, RouteSignature};
 use std::collections::{HashMap, HashSet};
 
@@ -117,10 +118,43 @@ impl RouteEndpointCells {
         endpoint_threshold: f64,
         cell_size_deg: f64,
     ) -> Self {
-        let mut cells = Self::new(&sig.start_point, &sig.end_point, cell_size_deg);
-        if haversine_distance(&sig.start_point, &sig.end_point) < endpoint_threshold {
-            cells.loop_footprint =
-                Bounds::from_points(&sig.points).map(|b| widen_bounds(&b, endpoint_threshold));
+        Self::for_ends(
+            &sig.start_point,
+            &sig.end_point,
+            || Bounds::from_points(&sig.points),
+            endpoint_threshold,
+            cell_size_deg,
+        )
+    }
+
+    /// The cells of a member held as its outline, the same cells its
+    /// signature gives.
+    pub fn for_outline(
+        outline: &MemberOutline,
+        endpoint_threshold: f64,
+        cell_size_deg: f64,
+    ) -> Self {
+        Self::for_ends(
+            &outline.start_point,
+            &outline.end_point,
+            || outline.footprint,
+            endpoint_threshold,
+            cell_size_deg,
+        )
+    }
+
+    /// The cells of a route from its ends, with the box of its points as the
+    /// footprint when the ends are within `endpoint_threshold` of each other.
+    fn for_ends(
+        start: &GpsPoint,
+        end: &GpsPoint,
+        footprint: impl FnOnce() -> Option<Bounds>,
+        endpoint_threshold: f64,
+        cell_size_deg: f64,
+    ) -> Self {
+        let mut cells = Self::new(start, end, cell_size_deg);
+        if haversine_distance(start, end) < endpoint_threshold {
+            cells.loop_footprint = footprint().map(|b| widen_bounds(&b, endpoint_threshold));
         }
         cells
     }

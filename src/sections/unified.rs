@@ -83,7 +83,7 @@
 //!
 //! | Rule | Function |
 //! |------|----------|
-//! | 1 evidence grid | [`build_coverage_grid`], whose build ([`build_coverage_grid_from`]) drops lift ground with [`lift_spans_tuned`] and restores confirmed ground with [`rescue_confirmed`] |
+//! | 1 evidence grid | `build_coverage_grid`, whose build ([`build_coverage_grid_from`]) drops lift ground with [`lift_spans_tuned`] and restores confirmed ground with [`rescue_confirmed`] |
 //! | 2 traffic partition | [`partition_supernodes`] (per sport or pooled via [`partition_pooled`]) |
 //! | 3 visible boundaries | [`merge_non_fork_boundaries`], explained by [`explain_boundaries`] |
 //! | 4 support | [`has_support`] and [`required_visits_for_length`] |
@@ -242,10 +242,17 @@ pub use fold::FoldWork;
 #[cfg(test)]
 use fold::route_only;
 pub use fold::{
-    CLUSTER_GAP_M, ClusterFootprint, SectionEvidenceCache, bbox_of, clusters_touched_by,
-    pool_for_fold,
+    CLUSTER_GAP_M, ClusterFootprint, ClusterProjection, SectionEvidenceCache, bbox_of,
+    cluster_projection_lat, clusters_touched_by, pool_for_fold,
 };
 use fold::{RescueMemo, fold_by_sport};
+
+mod runtime;
+
+pub use runtime::{
+    DetectRuntime, LIGHT_POOL_REACH_M, LightRuntime, POOL_POINT_BYTES, PoolDetection, PoolRefused,
+    PoolTrack, detect_over_pool,
+};
 
 /// One contributing activity's single-pass portion through a component:
 /// (track index, start point, end point, metres).
@@ -1309,6 +1316,36 @@ pub fn same_traffic_share(config: &SectionConfig) -> f64 {
     1.0 - clamped_divergence(config)
 }
 
+/// Snaps a latitude to the quantisation lattice, so the projection is a step
+/// function of the activity set (see `Tunables::ref_lat_quant_deg`).
+fn snap_projection_lat(lat: f64, tun: &Tunables) -> f64 {
+    (lat / tun.ref_lat_quant_deg).round() * tun.ref_lat_quant_deg
+}
+
+/// The latitude a pool projects at: the mean of every fiftieth point of its
+/// tracks, snapped to the lattice. The one owner of that expression, read by
+/// the grid build and by [`cluster_projection_lat`].
+pub(super) fn mean_projection_lat<'a>(
+    tracks: impl IntoIterator<Item = &'a [GpsPoint]>,
+    tun: &Tunables,
+) -> f64 {
+    // Summed in sorted order: float addition is not permutation
+    // stable, and the catalogue must not depend on arrival order
+    // even at the last bit of a cell boundary.
+    let mut lats: Vec<f64> = tracks
+        .into_iter()
+        .flat_map(|pts| pts.iter().step_by(50).map(|p| p.latitude))
+        .collect();
+    lats.sort_unstable_by(f64::total_cmp);
+    if lats.is_empty() {
+        0.0
+    } else {
+        let mean = lats.iter().sum::<f64>() / lats.len() as f64;
+        snap_projection_lat(mean, tun)
+    }
+}
+
+#[cfg(test)]
 fn build_coverage_grid(
     tracks: &[(&str, &[GpsPoint])],
     seconds: &[&[f64]],
@@ -1316,10 +1353,10 @@ fn build_coverage_grid(
     tun: &Tunables,
     leaves: &mut LeafMemos,
 ) -> CoverageGrid {
-    build_coverage_grid_from(None, tracks, seconds, cell_size_m, tun, leaves)
+    build_coverage_grid_from(None, tracks, seconds, cell_size_m, tun, leaves, None)
 }
 
-/// [`build_coverage_grid`] that folds only the tracks a previous grid has
+/// `build_coverage_grid` that folds only the tracks a previous grid has
 /// not seen, when that grid was built over a prefix of the same tracks in
 /// the same order, on the same projection, with the same keep ranges for
 /// each of them. Cell sets are unions, so folding the rest onto the old
@@ -1331,24 +1368,11 @@ fn build_coverage_grid_from(
     cell_size_m: f64,
     tun: &Tunables,
     leaves: &mut LeafMemos,
+    projection_lat: Option<f64>,
 ) -> CoverageGrid {
-    let ref_lat: f64 = {
-        // Summed in sorted order: float addition is not permutation
-        // stable, and the catalogue must not depend on arrival order
-        // even at the last bit of a cell boundary.
-        let mut lats: Vec<f64> = tracks
-            .iter()
-            .flat_map(|(_, pts)| pts.iter().step_by(50).map(|p| p.latitude))
-            .collect();
-        lats.sort_unstable_by(f64::total_cmp);
-        if lats.is_empty() {
-            0.0
-        } else {
-            // Snap to the quantisation lattice so the projection is a step
-            // function of the activity set (see `Tunables::ref_lat_quant_deg`).
-            let mean = lats.iter().sum::<f64>() / lats.len() as f64;
-            (mean / tun.ref_lat_quant_deg).round() * tun.ref_lat_quant_deg
-        }
+    let ref_lat: f64 = match projection_lat {
+        Some(lat) => snap_projection_lat(lat, tun),
+        None => mean_projection_lat(tracks.iter().map(|(_, pts)| *pts), tun),
     };
     let grid = CellGrid::new(cell_size_m, ref_lat);
 
@@ -1458,7 +1482,7 @@ fn build_coverage_grid_from(
 
 /// Accumulate one track's coverage into the grid maps: its unique-cell
 /// visits (`cell_tracks`) and its per-cell pass class (`cell_passes`).
-/// The per-track step of [`build_coverage_grid`].
+/// The per-track step of `build_coverage_grid`.
 ///
 /// `t` is the track's index in the cluster's track ordering (the `u32`
 /// the grid keys everything by); `keep_t` is its lift-excluded keep
@@ -5917,6 +5941,7 @@ fn detect_for_sport(
     section_idx: &mut usize,
     records: &mut Vec<BoundaryRecord>,
     starts: &HashMap<String, i64>,
+    projection_lat: Option<f64>,
 ) -> Vec<FrequentSection> {
     if sport_tracks.len() < config.min_activities as usize {
         return Vec::new();
@@ -5937,6 +5962,7 @@ fn detect_for_sport(
             section_idx,
             records,
             starts,
+            projection_lat,
         ));
     }
     sections
@@ -5959,13 +5985,22 @@ fn detect_for_cluster(
     section_idx: &mut usize,
     records: &mut Vec<BoundaryRecord>,
     starts: &HashMap<String, i64>,
+    projection_lat: Option<f64>,
 ) -> Vec<FrequentSection> {
     if sport_tracks.len() < config.min_activities as usize {
         return Vec::new();
     }
     let cell_size = cluster_cell_size(config);
     let mut leaves = LeafMemos::default();
-    let coverage = build_coverage_grid(sport_tracks, sport_seconds, cell_size, tun, &mut leaves);
+    let coverage = build_coverage_grid_from(
+        None,
+        sport_tracks,
+        sport_seconds,
+        cell_size,
+        tun,
+        &mut leaves,
+        projection_lat,
+    );
     detect_for_cluster_with_grid(
         sport,
         sport_tracks,
@@ -5985,7 +6020,7 @@ fn detect_for_cluster(
 /// already-built [`CoverageGrid`]. A pure function of `(coverage,
 /// sport_tracks)`: given the same grid and the same track ordering it
 /// emits byte-identical sections. Both the batch and the cached
-/// incremental build the grid ([`build_coverage_grid`]) then call this, so
+/// incremental build the grid (`build_coverage_grid`) then call this, so
 /// a touched cluster's recompute matches the batch exactly.
 #[allow(clippy::too_many_arguments)]
 /// The memo keys of one candidate: the sorted portion set plus the config
@@ -8372,6 +8407,12 @@ pub struct DetectInput<'a> {
     /// [`Tunables::occasion_span_h`] form one occasion, and every support
     /// floor counts occasions. `None` makes each activity its own occasion.
     pub start_epochs: Option<&'a HashMap<String, i64>>,
+    /// The latitude every cluster of the pool projects at, in place of the
+    /// mean of its own tracks. A pool narrower than the cluster it was drawn
+    /// from names the cluster's, so its cells fall where the whole cluster's
+    /// do. Snapped to the [`Tunables::ref_lat_quant_deg`] lattice. The fold
+    /// holds whole clusters and ignores it.
+    pub projection_lat: Option<f64>,
 }
 
 impl<'a> DetectInput<'a> {
@@ -8385,6 +8426,7 @@ impl<'a> DetectInput<'a> {
             seconds: &[],
             sport_types,
             start_epochs: None,
+            projection_lat: None,
         }
     }
 
@@ -8397,6 +8439,13 @@ impl<'a> DetectInput<'a> {
     /// Adds per-activity start times.
     pub fn with_start_epochs(mut self, start_epochs: &'a HashMap<String, i64>) -> Self {
         self.start_epochs = Some(start_epochs);
+        self
+    }
+
+    /// Projects every cluster of the pool at `lat`, snapped to the lattice.
+    /// See [`cluster_projection_lat`] for the value of a whole cluster.
+    pub fn with_projection_lat(mut self, lat: f64) -> Self {
+        self.projection_lat = Some(lat);
         self
     }
 }
@@ -8413,15 +8462,32 @@ pub fn detect_batch(input: &DetectInput, config: &SectionConfig, tun: &Tunables)
         tracks,
         seconds,
         sport_types,
+        projection_lat,
         ..
     } = *input;
     if config.pool_sports {
         let pooled = pooled_sports(tracks);
-        let mut out = detect_by_sport(tracks, seconds, &pooled, start_epochs, config, tun);
+        let mut out = detect_by_sport(
+            tracks,
+            seconds,
+            &pooled,
+            start_epochs,
+            config,
+            tun,
+            projection_lat,
+        );
         relabel_sports(&mut out.sections, sport_types);
         return out;
     }
-    detect_by_sport(tracks, seconds, sport_types, start_epochs, config, tun)
+    detect_by_sport(
+        tracks,
+        seconds,
+        sport_types,
+        start_epochs,
+        config,
+        tun,
+        projection_lat,
+    )
 }
 
 /// The convenience over [`detect_batch`]: no start times, default
@@ -8469,6 +8535,7 @@ fn detect_by_sport(
     start_epochs: &HashMap<String, i64>,
     config: &SectionConfig,
     tun: &Tunables,
+    projection_lat: Option<f64>,
 ) -> Detection {
     const NO_TIME: &[f64] = &[];
     // Partition tracks per sport; sections never span sports.
@@ -8498,6 +8565,7 @@ fn detect_by_sport(
             &mut idx,
             &mut boundaries,
             start_epochs,
+            projection_lat,
         );
         all_sections.extend(sections);
     }
@@ -9326,7 +9394,7 @@ fn disambiguate_id(id: &str, reserved: &HashSet<String>, emitted: &[FrequentSect
 // per-cluster decomposition, minus the clusters the add did not reach.
 //
 // The touched cluster is recomputed with a FRESH reference latitude (a plain
-// [`build_coverage_grid`] over its members), so it is byte-identical to what the
+// `build_coverage_grid` over its members), so it is byte-identical to what the
 // batch computes for that cluster. An earlier design froze the reference
 // latitude and folded the grid in place; measurement retired it, the grid build
 // is ~3% of a cluster's detect cost (discovery dominates), so the fold saved
@@ -9673,9 +9741,17 @@ struct ClusterEvidence {
     /// Union of the member bboxes: a routing pre-filter so a new activity far
     /// from this cluster is rejected in O(1) instead of scanning every member.
     union_bbox: (f64, f64, f64, f64),
-    /// The reference latitude of the last rebuild (the batch's set-mean over the
-    /// members). Informational; a rebuild recomputes it.
+    /// The latitude the cluster's last recompute projected at: the batch's
+    /// set-mean over the members, or for a cluster too small to cut, the mean
+    /// its grid would take. A rebuild recomputes it.
     ref_lat: f64,
+    /// Whether `ref_lat` was taken over the members the cluster holds now.
+    /// Every recompute sets it and every membership change clears it, so a
+    /// caller routing against a stored cache never reads a latitude left from
+    /// an earlier membership. A cache written before the field existed reads
+    /// as not current, which a caller treats as unknown.
+    #[serde(default)]
+    ref_lat_current: bool,
     /// The cluster's last-emitted sections, reused verbatim whenever an add does
     /// not touch this cluster.
     sections: Vec<FrequentSection>,
@@ -9704,6 +9780,7 @@ impl ClusterEvidence {
             member_bboxes: Vec::new(),
             union_bbox: (f64::MAX, f64::MIN, f64::MAX, f64::MIN),
             ref_lat: 0.0,
+            ref_lat_current: false,
             sections: Vec::new(),
             grid: None,
             dirty: false,
@@ -9722,6 +9799,7 @@ impl ClusterEvidence {
         u.2 = u.2.min(bbox.2);
         u.3 = u.3.max(bbox.3);
         self.dirty = true;
+        self.ref_lat_current = false;
     }
 
     /// Forget every member `keep` rejects, with its bbox, and rebuild the union
@@ -9750,6 +9828,7 @@ impl ClusterEvidence {
         self.member_bboxes = kept;
         self.union_bbox = union;
         self.grid = None;
+        self.ref_lat_current = false;
         true
     }
 
@@ -9959,6 +10038,10 @@ mod resolve_track_requirement;
 #[cfg(test)]
 #[path = "tests/unified_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/unified_runtime.rs"]
+mod runtime_tests;
 
 #[cfg(test)]
 #[path = "tests/unified_seam_tests.rs"]

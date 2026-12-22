@@ -2932,3 +2932,116 @@ fn a_detour_split_by_a_drawn_lines_ring_is_still_drawn() {
             .collect::<Vec<_>>()
     );
 }
+
+// ------------------------------------------------------ projection latitude
+
+/// A north-south corridor ridden by `count` outings from `y0` to `y1`, with
+/// staggered ends, east of the origin.
+fn meridian_corridor(prefix: &str, count: usize, y0: f64, y1: f64) -> Tracks {
+    (0..count)
+        .map(|i| {
+            let stagger = 40.0 * i as f64;
+            let lateral = 9.0 * i as f64;
+            let path = shapes::densify(&[(lateral, y0 - stagger), (lateral, y1 + stagger)]);
+            (
+                format!("{prefix}_{i}"),
+                shapes::track(&shapes::wobble(&path, 2.5, i as f64 * 0.7)),
+            )
+        })
+        .collect()
+}
+
+fn ends_of(sections: &[FrequentSection]) -> Vec<[i64; 4]> {
+    let mut out: Vec<[i64; 4]> = sections
+        .iter()
+        .filter_map(|s| {
+            let (a, b) = (s.polyline.first()?, s.polyline.last()?);
+            let q = |v: f64| (v * 1e6).round() as i64;
+            Some([q(a.latitude), q(a.longitude), q(b.latitude), q(b.longitude)])
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Scenario: one cluster spans two latitude bands, and a pool of the southern
+/// outings alone would project at the southern band's mean.
+/// Expected behaviour: given the whole cluster's latitude, that pool cuts the
+/// same ground the whole cluster cuts for those outings.
+#[test]
+fn a_pool_narrower_than_its_cluster_cuts_on_the_clusters_grid_when_given_its_latitude() {
+    let south = meridian_corridor("south", 6, 0.0, 15_000.0);
+    let north = meridian_corridor("north", 6, 20_000.0, 40_000.0);
+    let whole: Tracks = south.iter().chain(north.iter()).cloned().collect();
+    let sports = shapes::pooled(&whole);
+    let cfg = config();
+    let tun = Tunables::DEFAULT;
+
+    let cluster_lat =
+        tracematch::sections::cluster_projection_lat(whole.iter().map(|(_, p)| p.as_slice()), &tun);
+    let pool_lat =
+        tracematch::sections::cluster_projection_lat(south.iter().map(|(_, p)| p.as_slice()), &tun);
+    assert!(
+        (cluster_lat - pool_lat).abs() > 0.05,
+        "fixture must put the pool on another lattice step"
+    );
+
+    let from_whole = detect_batch(&DetectInput::new(&whole, &sports), &cfg, &tun);
+    let south_ids: std::collections::HashSet<&str> =
+        south.iter().map(|(id, _)| id.as_str()).collect();
+    let expected: Vec<FrequentSection> = from_whole
+        .sections
+        .into_iter()
+        .filter(|s| {
+            s.activity_ids
+                .iter()
+                .all(|id| south_ids.contains(id.as_str()))
+        })
+        .collect();
+    assert!(
+        !expected.is_empty(),
+        "the southern ground must yield sections"
+    );
+
+    let given = detect_batch(
+        &DetectInput::new(&south, &sports).with_projection_lat(cluster_lat),
+        &cfg,
+        &tun,
+    );
+    assert_eq!(ends_of(&given.sections), ends_of(&expected));
+
+    let own = detect_batch(&DetectInput::new(&south, &sports), &cfg, &tun);
+    assert_ne!(
+        ends_of(&own.sections),
+        ends_of(&expected),
+        "without the latitude the pool projects at its own mean"
+    );
+}
+
+/// Expected behaviour: a latitude off the lattice is snapped to it, so the
+/// pool lands on a grid a full run could use; none given changes nothing.
+#[test]
+fn a_projection_latitude_off_the_lattice_is_snapped_and_absent_changes_nothing() {
+    let tracks = meridian_corridor("lone", 6, 0.0, 15_000.0);
+    let sports = shapes::pooled(&tracks);
+    let cfg = config();
+    let tun = Tunables::DEFAULT;
+    let own = cluster_lat(&tracks, &tun);
+    let base = detect_batch(&DetectInput::new(&tracks, &sports), &cfg, &tun);
+    let same = detect_batch(
+        &DetectInput::new(&tracks, &sports).with_projection_lat(own),
+        &cfg,
+        &tun,
+    );
+    assert_eq!(ends_of(&same.sections), ends_of(&base.sections));
+    let nudged = detect_batch(
+        &DetectInput::new(&tracks, &sports).with_projection_lat(own + tun.ref_lat_quant_deg * 0.2),
+        &cfg,
+        &tun,
+    );
+    assert_eq!(ends_of(&nudged.sections), ends_of(&base.sections));
+}
+
+fn cluster_lat(tracks: &Tracks, tun: &Tunables) -> f64 {
+    tracematch::sections::cluster_projection_lat(tracks.iter().map(|(_, p)| p.as_slice()), tun)
+}

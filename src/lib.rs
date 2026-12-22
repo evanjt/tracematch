@@ -53,13 +53,13 @@ pub use matching::{PARTIAL_MATCH_PERCENTAGE, compare_routes};
 pub mod grouping;
 pub mod grouping_filter;
 pub use grouping::{
-    GROUPING_PHASE_COMPARING, group_signatures, group_signatures_with_matches,
+    GROUPING_PHASE_COMPARING, MemberOutline, group_signatures, group_signatures_with_matches,
     group_signatures_with_progress,
 };
 #[cfg(feature = "parallel")]
 pub use grouping::{
-    group_incremental, group_incremental_with_matches, group_signatures_parallel,
-    group_signatures_parallel_with_matches,
+    group_incremental, group_incremental_with_loader, group_incremental_with_matches,
+    group_signatures_parallel, group_signatures_parallel_with_matches,
 };
 
 // Geographic utilities (distance, bounds, center calculations)

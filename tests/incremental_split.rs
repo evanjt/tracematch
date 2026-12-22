@@ -5,7 +5,14 @@
 //! a full regroup would, instead of leaving it in the group unchecked. Both
 //! batch grouping paths split it out as well.
 
-use tracematch::grouping::group_incremental_with_matches;
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tracematch::grouping::{
+    MemberOutline, group_incremental_with_loader, group_incremental_with_matches,
+};
 use tracematch::{
     GpsPoint, GroupingResult, MatchConfig, RouteGroup, RouteSignature, group_signatures_parallel,
     group_signatures_parallel_with_matches, group_signatures_with_matches,
@@ -194,4 +201,140 @@ fn the_parallel_batch_path_splits_a_ride_that_diverges_in_the_middle() {
 fn the_sequential_batch_path_splits_a_ride_that_diverges_in_the_middle() {
     let result = group_signatures_with_matches(&mixed_batch(), &MatchConfig::default());
     assert_detours_split_from_direct_rides(&result);
+}
+
+/// A signature handed out by a loader, counted while it is held.
+struct Held {
+    signature: RouteSignature,
+    live: Arc<AtomicUsize>,
+}
+
+impl Borrow<RouteSignature> for Held {
+    fn borrow(&self) -> &RouteSignature {
+        &self.signature
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One route of `members` direct rides, a quarter of them detours, and two
+/// new rides that reach it: one direct and one detour.
+fn one_large_route(members: usize) -> (Vec<RouteSignature>, RouteGroup, Vec<RouteSignature>) {
+    let config = MatchConfig::default();
+    let existing: Vec<RouteSignature> = (0..members)
+        .map(|i| {
+            let peak = if i % 4 == 3 { DETOUR_PEAK_DEG } else { 0.0 };
+            signature(&format!("m_{i:04}"), &route(peak, i as f64 * 0.000_001))
+        })
+        .collect();
+    let mut groups = group_signatures_parallel(&existing, &config);
+    assert_eq!(groups.len(), 1, "endpoint matching makes one route of them");
+    let group = groups.remove(0);
+    let new = vec![
+        signature("new_direct", &route(0.0, 0.000_02)),
+        signature("new_detour", &route(DETOUR_PEAK_DEG, 0.000_02)),
+    ];
+    (existing, group, new)
+}
+
+/// Groups the new rides into the route through a loader, and returns what
+/// it gave and the most signatures the loader had out at once.
+fn group_through_loader(
+    existing: &[RouteSignature],
+    group: &RouteGroup,
+    new: &[RouteSignature],
+) -> (GroupingResult, usize) {
+    let live = Arc::new(AtomicUsize::new(0));
+    let peak = AtomicUsize::new(0);
+    let store: HashMap<&str, &RouteSignature> = existing
+        .iter()
+        .map(|s| (s.activity_id.as_str(), s))
+        .collect();
+    let outlines: Vec<MemberOutline> = existing.iter().map(MemberOutline::of).collect();
+    let load = |ids: &[&str]| -> Option<Vec<Held>> {
+        let read: Vec<Held> = ids
+            .iter()
+            .filter_map(|id| store.get(id))
+            .map(|s| Held {
+                signature: (*s).clone(),
+                live: Arc::clone(&live),
+            })
+            .collect();
+        let now = live.fetch_add(read.len(), Ordering::SeqCst) + read.len();
+        peak.fetch_max(now, Ordering::SeqCst);
+        Some(read)
+    };
+    let result = group_incremental_with_loader(
+        new,
+        std::slice::from_ref(group),
+        &outlines,
+        load,
+        &MatchConfig::default(),
+    )
+    .expect("every read succeeds");
+    assert_eq!(live.load(Ordering::SeqCst), 0, "every read is dropped");
+    (result, peak.load(Ordering::SeqCst))
+}
+
+/// The groups and every member's match, in a form two results compare by.
+fn outcome(result: &GroupingResult) -> Vec<String> {
+    let mut lines: Vec<String> = result
+        .groups
+        .iter()
+        .map(|g| {
+            format!(
+                "{} rep={} {:?} {:?}",
+                g.group_id, g.representative_id, g.activity_ids, g.bounds
+            )
+        })
+        .collect();
+    for (group_id, matches) in &result.activity_matches {
+        for m in matches {
+            lines.push(format!(
+                "{group_id} {} {} {:?}",
+                m.activity_id, m.match_percentage, m.direction
+            ));
+        }
+    }
+    lines.sort();
+    lines
+}
+
+#[test]
+fn grouping_through_a_loader_gives_what_grouping_held_signatures_gives() {
+    let (existing, group, new) = one_large_route(40);
+
+    let held = group_incremental_with_matches(
+        &new,
+        std::slice::from_ref(&group),
+        &existing,
+        &MatchConfig::default(),
+    );
+    let (loaded, _) = group_through_loader(&existing, &group, &new);
+
+    assert!(
+        held.groups.len() > 1,
+        "the detours split, so the measurement and split ran: {:?}",
+        held.groups
+    );
+    assert_eq!(outcome(&loaded), outcome(&held));
+}
+
+#[test]
+fn the_signatures_held_at_once_do_not_rise_with_the_members_of_one_route() {
+    let (existing, group, new) = one_large_route(40);
+    let (_, small) = group_through_loader(&existing, &group, &new);
+    let (existing, group, new) = one_large_route(160);
+    let (_, large) = group_through_loader(&existing, &group, &new);
+
+    assert!(small > 0, "the route's members were read");
+    assert!(
+        small < 40,
+        "a route is never read whole: {small} of 40 held"
+    );
+    assert_eq!(large, small, "four times the members, the same peak held");
 }

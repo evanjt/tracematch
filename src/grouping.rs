@@ -3,6 +3,9 @@
 //! This module provides functionality to group similar routes together
 //! using spatial indexing and Union-Find for efficient grouping.
 
+use std::borrow::Borrow;
+#[cfg(feature = "parallel")]
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(feature = "parallel")]
 use std::sync::OnceLock;
@@ -290,7 +293,11 @@ pub fn group_signatures_with_matches(
         .map(|s| (s.activity_id.as_str(), s))
         .collect();
 
-    compute_matches_and_split(&initial_groups, &sig_map, config, &HashSet::new())
+    compute_matches_and_split(
+        &initial_groups,
+        &mut HeldMembers::new(&sig_map, config),
+        &HashSet::new(),
+    )
 }
 
 /// Group signatures using parallel processing.
@@ -396,7 +403,11 @@ pub fn group_signatures_parallel_with_matches(
         .map(|s| (s.activity_id.as_str(), s))
         .collect();
 
-    compute_matches_and_split(&initial_groups, &sig_map, config, &HashSet::new())
+    compute_matches_and_split(
+        &initial_groups,
+        &mut HeldMembers::new(&sig_map, config),
+        &HashSet::new(),
+    )
 }
 
 /// Incremental grouping: efficiently add new signatures to existing groups.
@@ -432,39 +443,159 @@ pub fn group_incremental_with_matches(
     existing_signatures: &[RouteSignature],
     config: &MatchConfig,
 ) -> GroupingResult {
-    use rayon::prelude::*;
-
-    if new_signatures.is_empty() {
-        return GroupingResult {
-            groups: existing_groups.to_vec(),
-            activity_matches: HashMap::new(),
-        };
+    if let Some(result) = incremental_without_pairs(new_signatures, existing_groups, config) {
+        return result;
     }
-
-    if existing_groups.is_empty() {
-        // No existing groups - just group the new signatures
-        return group_signatures_parallel_with_matches(new_signatures, config);
-    }
-
-    // Combine all signatures (existing first, new second). The endpoint
-    // grid uses the combined index space; we'll filter "new ∩ pair" below.
-    let all_signatures: Vec<&RouteSignature> = existing_signatures
+    let sig_map: HashMap<&str, &RouteSignature> = existing_signatures
         .iter()
         .chain(new_signatures.iter())
+        .map(|s| (s.activity_id.as_str(), s))
         .collect();
-    let existing_n = existing_signatures.len();
-
     let cell_size = cell_size_for_endpoint_threshold(config.endpoint_threshold);
-    let endpoints: Vec<RouteEndpointCells> = all_signatures
+    let existing_ids: Vec<&str> = existing_signatures
+        .iter()
+        .map(|s| s.activity_id.as_str())
+        .collect();
+    let existing_cells: Vec<RouteEndpointCells> = existing_signatures
         .iter()
         .map(|s| RouteEndpointCells::for_signature(s, config.endpoint_threshold, cell_size))
         .collect();
-    let candidate_pairs = endpoint_grid_filtered_pairs(&endpoints, cell_size);
+    group_incremental_through(
+        new_signatures,
+        existing_groups,
+        &existing_ids,
+        existing_cells,
+        &mut HeldMembers::new(&sig_map, config),
+        config,
+    )
+}
 
-    let sig_map: HashMap<&str, &RouteSignature> = all_signatures
+/// An existing member as the loading grouping holds it while it works: its
+/// ends and boxes, never its points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberOutline {
+    pub activity_id: String,
+    pub start_point: GpsPoint,
+    pub end_point: GpsPoint,
+    /// The box the signature carries, which a group's bounds are built from.
+    pub bounds: Bounds,
+    /// The box of the signature's points, `None` when it has none, which a
+    /// loop's footprint is built from.
+    pub footprint: Option<Bounds>,
+}
+
+impl MemberOutline {
+    pub fn of(signature: &RouteSignature) -> Self {
+        Self {
+            activity_id: signature.activity_id.clone(),
+            start_point: signature.start_point,
+            end_point: signature.end_point,
+            bounds: signature.bounds,
+            footprint: Bounds::from_points(&signature.points),
+        }
+    }
+}
+
+/// [`group_incremental_with_matches`] over existing members held as outlines,
+/// with `load` reading the signatures of the ids it is given. Candidate pairs
+/// come from the outlines alone. Existing signatures are read a chunk at a
+/// time, for that chunk's pairs, its measurement against a representative or
+/// the sample a representative is chosen from, and dropped before the next
+/// chunk is read, so what is held at once does not rise with a route's
+/// member count. The result is the one the held signatures give.
+///
+/// `load` returns the signatures of those ids that have one, in any order,
+/// and `None` when a read fails, which gives `None` here.
+#[cfg(feature = "parallel")]
+pub fn group_incremental_with_loader<S, L>(
+    new_signatures: &[RouteSignature],
+    existing_groups: &[RouteGroup],
+    existing: &[MemberOutline],
+    load: L,
+    config: &MatchConfig,
+) -> Option<GroupingResult>
+where
+    S: Borrow<RouteSignature> + Sync,
+    L: Fn(&[&str]) -> Option<Vec<S>>,
+{
+    if let Some(result) = incremental_without_pairs(new_signatures, existing_groups, config) {
+        return Some(result);
+    }
+    let cell_size = cell_size_for_endpoint_threshold(config.endpoint_threshold);
+    let existing_ids: Vec<&str> = existing.iter().map(|o| o.activity_id.as_str()).collect();
+    let existing_cells: Vec<RouteEndpointCells> = existing
         .iter()
-        .map(|s| (s.activity_id.as_str(), *s))
+        .map(|o| RouteEndpointCells::for_outline(o, config.endpoint_threshold, cell_size))
         .collect();
+    let mut reads = LoadedMembers {
+        new: new_signatures
+            .iter()
+            .map(|s| (s.activity_id.as_str(), s))
+            .collect(),
+        outlines: existing
+            .iter()
+            .map(|o| (o.activity_id.as_str(), o))
+            .collect(),
+        load: &load,
+        config,
+        failed: Cell::new(false),
+    };
+    let result = group_incremental_through(
+        new_signatures,
+        existing_groups,
+        &existing_ids,
+        existing_cells,
+        &mut reads,
+        config,
+    );
+    (!reads.failed.get()).then_some(result)
+}
+
+/// The incremental result when there is nothing to pair: no new signature
+/// leaves the groups as held, and no held group groups the new ones alone.
+#[cfg(feature = "parallel")]
+fn incremental_without_pairs(
+    new_signatures: &[RouteSignature],
+    existing_groups: &[RouteGroup],
+    config: &MatchConfig,
+) -> Option<GroupingResult> {
+    if new_signatures.is_empty() {
+        return Some(GroupingResult {
+            groups: existing_groups.to_vec(),
+            activity_matches: HashMap::new(),
+        });
+    }
+    if existing_groups.is_empty() {
+        return Some(group_signatures_parallel_with_matches(
+            new_signatures,
+            config,
+        ));
+    }
+    None
+}
+
+/// The incremental grouping both entry points run: pair the new signatures
+/// with each other and with the existing members their endpoints reach, join
+/// the pairs that match into the held groups, and measure and split the
+/// groups that gained a new member. `existing_cells` are the endpoint cells
+/// of `existing_ids`, in the same order.
+#[cfg(feature = "parallel")]
+fn group_incremental_through<R: MemberReads>(
+    new_signatures: &[RouteSignature],
+    existing_groups: &[RouteGroup],
+    existing_ids: &[&str],
+    existing_cells: Vec<RouteEndpointCells>,
+    reads: &mut R,
+    config: &MatchConfig,
+) -> GroupingResult {
+    let cell_size = cell_size_for_endpoint_threshold(config.endpoint_threshold);
+    let mut endpoints = existing_cells;
+    endpoints.extend(
+        new_signatures
+            .iter()
+            .map(|s| RouteEndpointCells::for_signature(s, config.endpoint_threshold, cell_size)),
+    );
+    let matches = new_pair_matches(new_signatures, existing_ids, &endpoints, cell_size, reads);
 
     let new_ids: HashSet<&str> = new_signatures
         .iter()
@@ -472,7 +603,7 @@ pub fn group_incremental_with_matches(
         .collect();
 
     // Initialise Union-Find with existing group structure
-    let mut uf = UnionFind::with_capacity(all_signatures.len());
+    let mut uf = UnionFind::with_capacity(existing_ids.len() + new_signatures.len());
     for group in existing_groups {
         if group.activity_ids.len() > 1 {
             let first = &group.activity_ids[0];
@@ -488,44 +619,6 @@ pub fn group_incremental_with_matches(
     for sig in new_signatures {
         uf.make_set(sig.activity_id.clone());
     }
-
-    // Filter candidate pairs to those involving at least one new signature.
-    // Indices < existing_n are existing; indices >= existing_n are new.
-    let new_or_mixed_pairs: Vec<(usize, usize)> = candidate_pairs
-        .into_iter()
-        .filter(|&(i, j)| i >= existing_n || j >= existing_n)
-        .collect();
-
-    // Each signature is resampled and indexed once, on first use by any pair.
-    let prepared: Vec<OnceLock<PreparedRoute>> =
-        all_signatures.iter().map(|_| OnceLock::new()).collect();
-
-    let matches: Vec<(String, String)> = new_or_mixed_pairs
-        .par_iter()
-        .filter_map(|&(i, j)| {
-            let sig1 = all_signatures[i];
-            let sig2 = all_signatures[j];
-
-            // Skip if BOTH are existing (already grouped), already
-            // filtered above, kept as a defence in depth.
-            let i_is_new = new_ids.contains(sig1.activity_id.as_str());
-            let j_is_new = new_ids.contains(sig2.activity_id.as_str());
-            if !i_is_new && !j_is_new {
-                return None;
-            }
-
-            if !pair_passes_gates(sig1, sig2, config) {
-                return None;
-            }
-
-            let prep1 = prepared[i].get_or_init(|| prepare_route(sig1, config));
-            let prep2 = prepared[j].get_or_init(|| prepare_route(sig2, config));
-            compare_prepared_routes(sig1, prep1, sig2, prep2, config)?;
-
-            Some((sig1.activity_id.clone(), sig2.activity_id.clone()))
-        })
-        .collect();
-
     for (id1, id2) in matches {
         uf.union(&id1, &id2);
     }
@@ -533,8 +626,7 @@ pub fn group_incremental_with_matches(
     let existing_reps = existing_representatives(existing_groups);
 
     let groups_map = uf.groups();
-    let groups =
-        build_route_groups_with_existing_reps(groups_map, &sig_map, &existing_reps, config);
+    let groups = build_route_groups_with_existing_reps(groups_map, reads, &existing_reps);
 
     let (touched, settled): (Vec<RouteGroup>, Vec<RouteGroup>) =
         groups.into_iter().partition(|g| {
@@ -550,44 +642,377 @@ pub fn group_incremental_with_matches(
         })
         .map(|g| g.group_id.as_str())
         .collect();
-    let mut result = compute_matches_and_split(&touched, &sig_map, config, &kept_reps);
+    let mut result = compute_matches_and_split(&touched, reads, &kept_reps);
     result.groups.extend(settled);
     result.groups.sort_by(|a, b| a.group_id.cmp(&b.group_id));
     result
 }
 
+/// The candidate pairs that hold a new signature and match, in the order the
+/// endpoint grid gives them. Indices below `existing_ids.len()` in
+/// `endpoints` are existing members, the rest the new signatures in order.
+/// Existing-with-existing pairs are never evaluated, since those members are
+/// already in their final group. The new signatures are held throughout; an
+/// existing member is read with its chunk, for the pairs it is in, and each
+/// signature is resampled and indexed once.
+#[cfg(feature = "parallel")]
+fn new_pair_matches<R: MemberReads>(
+    new_signatures: &[RouteSignature],
+    existing_ids: &[&str],
+    endpoints: &[RouteEndpointCells],
+    cell_size: f64,
+    reads: &R,
+) -> Vec<(String, String)> {
+    use rayon::prelude::*;
+
+    let config = reads.config();
+    let existing_n = existing_ids.len();
+    let pairs: Vec<(usize, usize)> = endpoint_grid_filtered_pairs(endpoints, cell_size)
+        .into_iter()
+        .filter(|&(i, j)| i >= existing_n || j >= existing_n)
+        .collect();
+    let new_prepared: Vec<OnceLock<PreparedRoute>> =
+        new_signatures.iter().map(|_| OnceLock::new()).collect();
+    let prepared_new =
+        |at: usize| new_prepared[at].get_or_init(|| prepare_route(&new_signatures[at], config));
+    // A pair's resamples are built only once its gates pass.
+    fn matches_pair<'p>(
+        sig1: &RouteSignature,
+        prep1: impl FnOnce() -> &'p PreparedRoute,
+        sig2: &RouteSignature,
+        prep2: impl FnOnce() -> &'p PreparedRoute,
+        config: &MatchConfig,
+    ) -> bool {
+        pair_passes_gates(sig1, sig2, config)
+            && compare_prepared_routes(sig1, prep1(), sig2, prep2(), config).is_some()
+    }
+
+    let mut matched = vec![false; pairs.len()];
+
+    // Pairs come as (i, j) with i < j, so a pair holding an existing member
+    // has it first, and a pair whose first is new is two new signatures.
+    let (among_new, by_existing): (Vec<usize>, Vec<usize>) =
+        (0..pairs.len()).partition(|&at| pairs[at].0 >= existing_n);
+    let found: Vec<bool> = among_new
+        .par_iter()
+        .map(|&at| {
+            let (i, j) = (pairs[at].0 - existing_n, pairs[at].1 - existing_n);
+            matches_pair(
+                &new_signatures[i],
+                || prepared_new(i),
+                &new_signatures[j],
+                || prepared_new(j),
+                config,
+            )
+        })
+        .collect();
+    for (at, found) in among_new.into_iter().zip(found) {
+        matched[at] = found;
+    }
+
+    let mut pairs_of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for at in by_existing {
+        pairs_of.entry(pairs[at].0).or_default().push(at);
+    }
+    let reached: Vec<usize> = pairs_of.keys().copied().collect();
+    for chunk in reached.chunks(reads.chunk()) {
+        let ids: Vec<&str> = chunk.iter().map(|&i| existing_ids[i]).collect();
+        let held = reads.read(&ids);
+        let held_at: HashMap<&str, usize> = held
+            .iter()
+            .enumerate()
+            .map(|(at, s)| (s.borrow().activity_id.as_str(), at))
+            .collect();
+        let held_prepared: Vec<OnceLock<PreparedRoute>> =
+            held.iter().map(|_| OnceLock::new()).collect();
+        let in_chunk: Vec<usize> = chunk.iter().flat_map(|i| pairs_of[i].clone()).collect();
+        let found: Vec<bool> = in_chunk
+            .par_iter()
+            .map(|&at| {
+                let (i, j) = pairs[at];
+                let Some(&h) = held_at.get(existing_ids[i]) else {
+                    return false;
+                };
+                let existing: &RouteSignature = held[h].borrow();
+                let j = j - existing_n;
+                matches_pair(
+                    existing,
+                    || held_prepared[h].get_or_init(|| prepare_route(existing, config)),
+                    &new_signatures[j],
+                    || prepared_new(j),
+                    config,
+                )
+            })
+            .collect();
+        for (at, found) in in_chunk.into_iter().zip(found) {
+            matched[at] = found;
+        }
+    }
+
+    let id = |at: usize| -> String {
+        if at < existing_n {
+            existing_ids[at].to_string()
+        } else {
+            new_signatures[at - existing_n].activity_id.clone()
+        }
+    };
+    pairs
+        .into_iter()
+        .zip(matched)
+        .filter(|(_, found)| *found)
+        .map(|((i, j), _)| (id(i), id(j)))
+        .collect()
+}
+
+/// How a grouping reads its members' signatures: for the pairs, for the
+/// bounds of a group, for each member's match to a representative, and for
+/// the sample a representative is chosen from.
+trait MemberReads {
+    /// A signature as these reads hand it out.
+    type Sig: Borrow<RouteSignature> + Sync;
+
+    fn config(&self) -> &MatchConfig;
+
+    /// Members read and dropped together.
+    fn chunk(&self) -> usize;
+
+    /// The signatures of those `ids` that have one, in any order.
+    fn read(&self, ids: &[&str]) -> Vec<Self::Sig>;
+
+    /// The box a member's signature carries, `None` when it has none.
+    fn bounds_of(&self, id: &str) -> Option<Bounds>;
+
+    /// Each member's match to `representative`, `None` when the
+    /// representative has no signature. A member with no signature, or one
+    /// the comparison does not reach, has no entry. The representative is
+    /// prepared once and the members a chunk at a time.
+    fn measure(
+        &mut self,
+        activity_ids: &[String],
+        representative: &str,
+    ) -> Option<Vec<ActivityMatchInfo>> {
+        let config = self.config();
+        let representative = self.read(&[representative]).into_iter().next()?;
+        let representative: &RouteSignature = representative.borrow();
+        let representative_prep = prepare_route(representative, config);
+        let mut measured = Vec::with_capacity(activity_ids.len());
+        for chunk in activity_ids.chunks(self.chunk()) {
+            let ids: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            let held = self.read(&ids);
+            let by_id: HashMap<&str, &RouteSignature> = held
+                .iter()
+                .map(|s| {
+                    let s: &RouteSignature = s.borrow();
+                    (s.activity_id.as_str(), s)
+                })
+                .collect();
+            measured.extend(chunk.iter().filter_map(|activity_id| {
+                let sig = by_id.get(activity_id.as_str())?;
+                match_to_representative(
+                    sig,
+                    &prepare_route(sig, config),
+                    representative,
+                    &representative_prep,
+                    config,
+                )
+            }));
+        }
+        Some(measured)
+    }
+
+    /// The member that best represents `members`, chosen from the sample
+    /// [`representative_sample`] takes, which alone is read.
+    fn best_representative(&self, members: &[&str]) -> String {
+        let sample = representative_sample(members);
+        let held = self.read(&sample);
+        let by_id: HashMap<&str, &RouteSignature> = held
+            .iter()
+            .map(|s| {
+                let s: &RouteSignature = s.borrow();
+                (s.activity_id.as_str(), s)
+            })
+            .collect();
+        find_best_representative(&sample, &by_id, self.config())
+    }
+}
+
+/// Every signature in memory, with each one's resample and index kept from
+/// its first comparison for every later one.
+struct HeldMembers<'a> {
+    signatures: &'a HashMap<&'a str, &'a RouteSignature>,
+    config: &'a MatchConfig,
+    prepared: HashMap<String, PreparedRoute>,
+}
+
+impl<'a> HeldMembers<'a> {
+    fn new(signatures: &'a HashMap<&'a str, &'a RouteSignature>, config: &'a MatchConfig) -> Self {
+        Self {
+            signatures,
+            config,
+            prepared: HashMap::new(),
+        }
+    }
+}
+
+impl<'a> MemberReads for HeldMembers<'a> {
+    type Sig = &'a RouteSignature;
+
+    fn config(&self) -> &MatchConfig {
+        self.config
+    }
+
+    fn chunk(&self) -> usize {
+        usize::MAX
+    }
+
+    fn read(&self, ids: &[&str]) -> Vec<&'a RouteSignature> {
+        ids.iter()
+            .filter_map(|id| self.signatures.get(id).copied())
+            .collect()
+    }
+
+    fn bounds_of(&self, id: &str) -> Option<Bounds> {
+        self.signatures.get(id).map(|s| s.bounds)
+    }
+
+    fn measure(
+        &mut self,
+        activity_ids: &[String],
+        representative: &str,
+    ) -> Option<Vec<ActivityMatchInfo>> {
+        let representative_sig = *self.signatures.get(representative)?;
+        let config = self.config;
+        let prepared = &mut self.prepared;
+        prepared
+            .entry(representative_sig.activity_id.clone())
+            .or_insert_with(|| prepare_route(representative_sig, config));
+        for activity_id in activity_ids {
+            if let Some(sig) = self.signatures.get(activity_id.as_str()) {
+                prepared
+                    .entry(activity_id.clone())
+                    .or_insert_with(|| prepare_route(sig, config));
+            }
+        }
+        let representative_prep = &prepared[&representative_sig.activity_id];
+
+        Some(
+            activity_ids
+                .iter()
+                .filter_map(|activity_id| {
+                    let activity_sig = self.signatures.get(activity_id.as_str())?;
+                    match_to_representative(
+                        activity_sig,
+                        &prepared[activity_id],
+                        representative_sig,
+                        representative_prep,
+                        config,
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn best_representative(&self, members: &[&str]) -> String {
+        find_best_representative(members, self.signatures, self.config)
+    }
+}
+
+/// Existing members read through a loader, a chunk at a time, beside the new
+/// signatures and the outlines held throughout. A member with no outline is
+/// one with no signature, as it is among held signatures.
+#[cfg(feature = "parallel")]
+struct LoadedMembers<'a, L> {
+    new: HashMap<&'a str, &'a RouteSignature>,
+    outlines: HashMap<&'a str, &'a MemberOutline>,
+    load: &'a L,
+    config: &'a MatchConfig,
+    /// Set when a read failed, which voids the result.
+    failed: Cell<bool>,
+}
+
+/// A signature [`LoadedMembers`] hands out: a new one it holds, or one it read.
+#[cfg(feature = "parallel")]
+enum LoadedSig<'a, S> {
+    New(&'a RouteSignature),
+    Read(S),
+}
+
+#[cfg(feature = "parallel")]
+impl<S: Borrow<RouteSignature>> Borrow<RouteSignature> for LoadedSig<'_, S> {
+    fn borrow(&self) -> &RouteSignature {
+        match self {
+            LoadedSig::New(sig) => sig,
+            LoadedSig::Read(sig) => sig.borrow(),
+        }
+    }
+}
+
+/// Existing members a loading grouping reads at once: one chunk of pairs or
+/// of a measurement, or the sample a representative is chosen from.
+#[cfg(feature = "parallel")]
+const MEMBERS_READ_AT_ONCE: usize = REPRESENTATIVE_SAMPLE_SIZE;
+
+#[cfg(feature = "parallel")]
+impl<'a, S, L> MemberReads for LoadedMembers<'a, L>
+where
+    S: Borrow<RouteSignature> + Sync,
+    L: Fn(&[&str]) -> Option<Vec<S>>,
+{
+    type Sig = LoadedSig<'a, S>;
+
+    fn config(&self) -> &MatchConfig {
+        self.config
+    }
+
+    fn chunk(&self) -> usize {
+        MEMBERS_READ_AT_ONCE
+    }
+
+    fn read(&self, ids: &[&str]) -> Vec<LoadedSig<'a, S>> {
+        let mut held: Vec<LoadedSig<'a, S>> = Vec::with_capacity(ids.len());
+        let mut wanted: Vec<&str> = Vec::new();
+        for &id in ids {
+            if let Some(&sig) = self.new.get(id) {
+                held.push(LoadedSig::New(sig));
+            } else if self.outlines.contains_key(id) {
+                wanted.push(id);
+            }
+        }
+        if !wanted.is_empty() {
+            match (self.load)(&wanted) {
+                Some(read) => held.extend(read.into_iter().map(LoadedSig::Read)),
+                None => self.failed.set(true),
+            }
+        }
+        held
+    }
+
+    fn bounds_of(&self, id: &str) -> Option<Bounds> {
+        self.new
+            .get(id)
+            .map(|s| s.bounds)
+            .or_else(|| self.outlines.get(id).map(|o| o.bounds))
+    }
+}
+
 /// Calculate match info for each activity in each group and split divergent groups.
 ///
-/// Shared logic between `group_signatures_with_matches` and
-/// `group_signatures_parallel_with_matches`.
-fn compute_matches_and_split(
+/// Shared by every grouping path, each reading its members through `reads`.
+fn compute_matches_and_split<R: MemberReads>(
     initial_groups: &[RouteGroup],
-    sig_map: &HashMap<&str, &RouteSignature>,
-    config: &MatchConfig,
+    reads: &mut R,
     kept_reps: &HashSet<&str>,
 ) -> GroupingResult {
     let mut final_groups: Vec<RouteGroup> = Vec::new();
     let mut activity_matches: HashMap<String, Vec<ActivityMatchInfo>> = HashMap::new();
-    let mut prepared: HashMap<String, PreparedRoute> = HashMap::new();
 
     for group in initial_groups {
-        let representative_sig = match sig_map.get(group.representative_id.as_str()) {
-            Some(sig) => *sig,
-            None => {
-                final_groups.push(group.clone());
-                continue;
-            }
-        };
-
         // Calculate match info for each activity using AMD-based matching
         let mut group = group.clone();
-        let mut matches = measure_matches(
-            &group.activity_ids,
-            sig_map,
-            representative_sig,
-            &mut prepared,
-            config,
-        );
+        let Some(mut matches) = reads.measure(&group.activity_ids, &group.representative_id) else {
+            final_groups.push(group);
+            continue;
+        };
 
         // A representative that fewer than MIN_SPLIT_GROUP_SIZE members reach would switch
         // the split off, so a group built round it is never checked. Choose again, unless
@@ -600,24 +1025,18 @@ fn compute_matches_and_split(
                 < MIN_SPLIT_GROUP_SIZE
         {
             let members: Vec<&str> = group.activity_ids.iter().map(String::as_str).collect();
-            let better = find_best_representative(&members, sig_map, config);
+            let better = reads.best_representative(&members);
             if better != group.representative_id
-                && let Some(better_sig) = sig_map.get(better.as_str())
+                && let Some(remeasured) = reads.measure(&group.activity_ids, &better)
             {
-                matches = measure_matches(
-                    &group.activity_ids,
-                    sig_map,
-                    better_sig,
-                    &mut prepared,
-                    config,
-                );
+                matches = remeasured;
                 group.representative_id = better;
             }
         }
         let group = &group;
 
         // Check if this group should be split
-        let split_groups = split_divergent_routes(group, &matches, sig_map, config);
+        let split_groups = split_divergent_routes(group, &matches, reads);
 
         if split_groups.len() == 1 {
             // No split occurred - use original group and matches
@@ -626,21 +1045,12 @@ fn compute_matches_and_split(
         } else {
             // Group was split - recalculate matches for each sub-group
             for split_group in split_groups {
-                let split_rep_sig = match sig_map.get(split_group.representative_id.as_str()) {
-                    Some(sig) => sig,
-                    None => {
-                        final_groups.push(split_group);
-                        continue;
-                    }
+                let Some(split_matches) =
+                    reads.measure(&split_group.activity_ids, &split_group.representative_id)
+                else {
+                    final_groups.push(split_group);
+                    continue;
                 };
-
-                let split_matches = measure_matches(
-                    &split_group.activity_ids,
-                    sig_map,
-                    split_rep_sig,
-                    &mut prepared,
-                    config,
-                );
 
                 activity_matches.insert(split_group.group_id.clone(), split_matches);
                 final_groups.push(split_group);
@@ -654,55 +1064,35 @@ fn compute_matches_and_split(
     }
 }
 
-/// Match each member against a representative signature.
-///
-/// `prepared` holds each signature's resample and R-tree, built the first time
-/// the signature is compared and reused by every later call.
-fn measure_matches(
-    activity_ids: &[String],
-    sig_map: &HashMap<&str, &RouteSignature>,
+/// One member's match to a representative, both already prepared. `None`
+/// when the comparison does not reach the minimum match percentage.
+fn match_to_representative(
+    activity_sig: &RouteSignature,
+    activity_prep: &PreparedRoute,
     representative_sig: &RouteSignature,
-    prepared: &mut HashMap<String, PreparedRoute>,
+    representative_prep: &PreparedRoute,
     config: &MatchConfig,
-) -> Vec<ActivityMatchInfo> {
-    prepared
-        .entry(representative_sig.activity_id.clone())
-        .or_insert_with(|| prepare_route(representative_sig, config));
-    for activity_id in activity_ids {
-        if let Some(sig) = sig_map.get(activity_id.as_str()) {
-            prepared
-                .entry(activity_id.clone())
-                .or_insert_with(|| prepare_route(sig, config));
-        }
-    }
-    let representative_prep = &prepared[&representative_sig.activity_id];
+) -> Option<ActivityMatchInfo> {
+    let result = compare_prepared_routes(
+        activity_sig,
+        activity_prep,
+        representative_sig,
+        representative_prep,
+        config,
+    )?;
 
-    activity_ids
-        .iter()
-        .filter_map(|activity_id| {
-            let activity_sig = sig_map.get(activity_id.as_str())?;
-            let result = compare_prepared_routes(
-                activity_sig,
-                &prepared[activity_id],
-                representative_sig,
-                representative_prep,
-                config,
-            )?;
+    log::debug!(
+        "tracematch: amd_match for {}: {:.1}% ({})",
+        activity_sig.activity_id,
+        result.match_percentage,
+        result.direction
+    );
 
-            log::debug!(
-                "tracematch: amd_match for {}: {:.1}% ({})",
-                activity_id,
-                result.match_percentage,
-                result.direction
-            );
-
-            Some(ActivityMatchInfo {
-                activity_id: activity_id.clone(),
-                match_percentage: result.match_percentage,
-                direction: result.direction,
-            })
-        })
-        .collect()
+    Some(ActivityMatchInfo {
+        activity_id: activity_sig.activity_id.clone(),
+        match_percentage: result.match_percentage,
+        direction: result.direction,
+    })
 }
 
 /// Build RouteGroup instances with full metadata from grouped activity IDs.
@@ -711,7 +1101,11 @@ fn build_route_groups(
     sig_map: &HashMap<&str, &RouteSignature>,
     config: &MatchConfig,
 ) -> Vec<RouteGroup> {
-    build_route_groups_with_existing_reps(groups_map, sig_map, &ExistingReps::new(), config)
+    build_route_groups_with_existing_reps(
+        groups_map,
+        &HeldMembers::new(sig_map, config),
+        &ExistingReps::new(),
+    )
 }
 
 /// Each existing member mapped to its group's size and representative. Output
@@ -751,11 +1145,10 @@ fn preserved_representative<'a>(
 
 /// Build RouteGroup instances, preserving existing representatives when available.
 /// This ensures incremental loading produces stable results.
-fn build_route_groups_with_existing_reps(
+fn build_route_groups_with_existing_reps<R: MemberReads>(
     groups_map: BTreeMap<String, Vec<String>>,
-    sig_map: &HashMap<&str, &RouteSignature>,
+    reads: &R,
     existing_reps: &ExistingReps,
-    config: &MatchConfig,
 ) -> Vec<RouteGroup> {
     groups_map
         .into_iter()
@@ -767,7 +1160,7 @@ fn build_route_groups_with_existing_reps(
                 .cloned()
                 .unwrap_or_else(|| {
                     let members: Vec<&str> = activity_ids.iter().map(String::as_str).collect();
-                    find_best_representative(&members, sig_map, config)
+                    reads.best_representative(&members)
                 });
 
             // Sentinel: route grouping doesn't know the sport. The caller
@@ -778,7 +1171,7 @@ fn build_route_groups_with_existing_reps(
             let sport_type = "Unknown".to_string();
 
             // Compute combined bounds from all signatures in group
-            let bounds = compute_group_bounds(&activity_ids, sig_map);
+            let bounds = compute_group_bounds(&activity_ids, reads);
 
             RouteGroup {
                 group_id,
@@ -798,16 +1191,13 @@ fn build_route_groups_with_existing_reps(
 }
 
 /// Compute combined bounds for a group of activity IDs.
-fn compute_group_bounds(
-    activity_ids: &[String],
-    sig_map: &HashMap<&str, &RouteSignature>,
-) -> Option<Bounds> {
-    let group_sigs: Vec<_> = activity_ids
+fn compute_group_bounds<R: MemberReads>(activity_ids: &[String], reads: &R) -> Option<Bounds> {
+    let group_bounds: Vec<Bounds> = activity_ids
         .iter()
-        .filter_map(|id| sig_map.get(id.as_str()))
+        .filter_map(|id| reads.bounds_of(id))
         .collect();
 
-    if group_sigs.is_empty() {
+    if group_bounds.is_empty() {
         return None;
     }
 
@@ -816,11 +1206,11 @@ fn compute_group_bounds(
     let mut min_lng = f64::MAX;
     let mut max_lng = f64::MIN;
 
-    for sig in group_sigs {
-        min_lat = min_lat.min(sig.bounds.min_lat);
-        max_lat = max_lat.max(sig.bounds.max_lat);
-        min_lng = min_lng.min(sig.bounds.min_lng);
-        max_lng = max_lng.max(sig.bounds.max_lng);
+    for bounds in group_bounds {
+        min_lat = min_lat.min(bounds.min_lat);
+        max_lat = max_lat.max(bounds.max_lat);
+        min_lng = min_lng.min(bounds.min_lng);
+        max_lng = max_lng.max(bounds.max_lng);
     }
 
     Some(Bounds {
@@ -915,11 +1305,10 @@ const MIN_SPLIT_GROUP_SIZE: usize = 2;
 /// 2. If low_match group has >= 2 activities, create a new group from them
 /// 3. Find new representative for the split group (activity with highest avg match to others)
 /// 4. Return the original group (possibly reduced) and any new split groups
-fn split_divergent_routes(
+fn split_divergent_routes<R: MemberReads>(
     group: &RouteGroup,
     matches: &[ActivityMatchInfo],
-    sig_map: &HashMap<&str, &RouteSignature>,
-    config: &MatchConfig,
+    reads: &R,
 ) -> Vec<RouteGroup> {
     // Partition activities by match percentage
     let high_match: Vec<&str> = matches
@@ -969,7 +1358,7 @@ fn split_divergent_routes(
         sport_type: group.sport_type.clone(),
         bounds: compute_group_bounds(
             &high_match.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            sig_map,
+            reads,
         ),
         custom_name: group.custom_name.clone(),
         best_time: None,
@@ -979,7 +1368,7 @@ fn split_divergent_routes(
     };
 
     // Find representative for split group (activity with highest avg match to others in split)
-    let split_representative = find_best_representative(&low_match, sig_map, config);
+    let split_representative = reads.best_representative(&low_match);
 
     // Create split group with new ID
     let split_group_id = format!("{}_split", group.group_id);
@@ -990,7 +1379,7 @@ fn split_divergent_routes(
         sport_type: group.sport_type.clone(),
         bounds: compute_group_bounds(
             &low_match.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            sig_map,
+            reads,
         ),
         custom_name: None,
         best_time: None,
@@ -1007,6 +1396,19 @@ fn split_divergent_routes(
 /// sorted ids.
 const REPRESENTATIVE_SAMPLE_SIZE: usize = 24;
 
+/// The members a representative is chosen among: every one, or for a group
+/// over `REPRESENTATIVE_SAMPLE_SIZE` members that many, evenly spaced through
+/// them.
+fn representative_sample<'m>(members: &[&'m str]) -> Vec<&'m str> {
+    if members.len() > REPRESENTATIVE_SAMPLE_SIZE {
+        (0..REPRESENTATIVE_SAMPLE_SIZE)
+            .map(|i| members[i * members.len() / REPRESENTATIVE_SAMPLE_SIZE])
+            .collect()
+    } else {
+        members.to_vec()
+    }
+}
+
 /// Find the best representative for a group of activities.
 /// Returns the activity with highest average checkpoint match to the others, which for
 /// a group over `REPRESENTATIVE_SAMPLE_SIZE` members is an evenly spaced sample of them.
@@ -1021,20 +1423,12 @@ fn find_best_representative(
     if members.len() == 1 {
         return members[0].to_string();
     }
-    let sampled: Vec<&str>;
-    let activity_ids = if members.len() > REPRESENTATIVE_SAMPLE_SIZE {
-        sampled = (0..REPRESENTATIVE_SAMPLE_SIZE)
-            .map(|i| members[i * members.len() / REPRESENTATIVE_SAMPLE_SIZE])
-            .collect();
-        &sampled[..]
-    } else {
-        members
-    };
+    let activity_ids = representative_sample(members);
 
     let mut best_id = activity_ids[0];
     let mut best_avg_match = 0.0;
 
-    for &candidate_id in activity_ids {
+    for &candidate_id in &activity_ids {
         let candidate_sig = match sig_map.get(candidate_id) {
             Some(sig) => sig,
             None => continue,
@@ -1044,7 +1438,7 @@ fn find_best_representative(
         let mut total_match = 0.0;
         let mut count = 0;
 
-        for &other_id in activity_ids {
+        for &other_id in &activity_ids {
             if other_id == candidate_id {
                 continue;
             }
@@ -1188,7 +1582,8 @@ mod split_membership_tests {
         ];
         let sig_map = HashMap::new();
 
-        let out = split_divergent_routes(&group, &matches, &sig_map, &MatchConfig::default());
+        let config = MatchConfig::default();
+        let out = split_divergent_routes(&group, &matches, &HeldMembers::new(&sig_map, &config));
 
         assert_eq!(out.len(), 2, "the divergent members still split");
         let mut ids: Vec<&str> = out
@@ -1339,7 +1734,8 @@ mod prepared_verification_tests {
         let kept: HashSet<&str> = HashSet::from(["g"]);
 
         RESAMPLE_CALLS.with(|c| c.set(0));
-        let result = compute_matches_and_split(&[group], &sig_map, &config, &kept);
+        let result =
+            compute_matches_and_split(&[group], &mut HeldMembers::new(&sig_map, &config), &kept);
 
         assert_eq!(result.activity_matches["g"].len(), 12);
         assert_eq!(RESAMPLE_CALLS.with(|c| c.get()), 12);

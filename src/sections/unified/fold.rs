@@ -134,6 +134,7 @@ impl SectionEvidenceCache {
                                 member_bboxes: c.member_bboxes.clone(),
                                 union_bbox: c.union_bbox,
                                 ref_lat: c.ref_lat,
+                                ref_lat_current: c.ref_lat_current,
                                 sections: c.sections.clone(),
                                 grid: None,
                                 dirty: c.dirty,
@@ -488,6 +489,17 @@ fn pad_bbox(bb: (f64, f64, f64, f64), gap_m: f64) -> (f64, f64, f64, f64) {
     )
 }
 
+/// Whether `other` lies within `reach_m` of `bbox`: `bbox` padded by the whole
+/// reach on every side overlaps `other`. The light pool's rule, on the same
+/// padding the cluster relation uses.
+pub(super) fn bounds_within(
+    bbox: (f64, f64, f64, f64),
+    other: (f64, f64, f64, f64),
+    reach_m: f64,
+) -> bool {
+    boxes_overlap(pad_bbox(bbox, 2.0 * reach_m), other)
+}
+
 /// Two padded boxes overlap: the [`geo_clusters`] union relation.
 fn boxes_overlap(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
     a.0 <= b.1 && b.0 <= a.1 && a.2 <= b.3 && b.2 <= a.3
@@ -591,6 +603,18 @@ pub fn pool_for_fold(
     pool
 }
 
+/// The latitude a whole cluster projects at, from its member tracks: the
+/// expression the detector's own grid build uses, so a caller never restates
+/// it. A caller that detects over a pool narrower than the cluster passes this
+/// to [`DetectInput::with_projection_lat`], and the pool cuts on the cluster's
+/// grid.
+pub fn cluster_projection_lat<'a>(
+    members: impl IntoIterator<Item = &'a [GpsPoint]>,
+    tun: &Tunables,
+) -> f64 {
+    super::mean_projection_lat(members, tun)
+}
+
 impl SectionEvidenceCache {
     /// The routing footprints of one sport bucket, in cluster order.
     ///
@@ -611,6 +635,44 @@ impl SectionEvidenceCache {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+/// One cluster as the last fold left it, for a caller that routes an activity
+/// and projects its pool without holding the cache.
+///
+/// `member_ids` is the set [`clusters_touched_by`] routes against once each
+/// member's bounds are known. `projection_lat` is the latitude the cluster's
+/// last recompute projected at, over the members it holds now: what
+/// [`cluster_projection_lat`] gives over those members. `None` when the cluster
+/// changed membership since it was cut, or the cache was written before the
+/// latitude was kept, so the caller cannot know which grid the next run uses.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClusterProjection {
+    /// The sport bucket, [`POOLED_SPORT`] under `pool_sports`.
+    pub sport: String,
+    /// Member activity ids in arrival order.
+    pub member_ids: Vec<String>,
+    /// The latitude the cluster projects at, if it is known.
+    pub projection_lat: Option<f64>,
+}
+
+impl SectionEvidenceCache {
+    /// Every cluster of every sport bucket, buckets in name order and clusters
+    /// in cache order, so the same cache always reports the same list.
+    pub fn cluster_projections(&self) -> Vec<ClusterProjection> {
+        let mut sports: Vec<&String> = self.sports.keys().collect();
+        sports.sort_unstable();
+        sports
+            .into_iter()
+            .flat_map(|sport| {
+                self.sports[sport].iter().map(move |c| ClusterProjection {
+                    sport: sport.clone(),
+                    member_ids: c.member_ids.clone(),
+                    projection_lat: (c.ref_lat_current && !c.dirty).then_some(c.ref_lat),
+                })
+            })
+            .collect()
     }
 }
 
@@ -679,7 +741,7 @@ fn bridge_only(
 
 /// Rebuild one cluster's coverage grid over its current members and re-run
 /// detection, storing the fresh catalogue. This is exactly the batch's
-/// per-cluster computation ([`build_coverage_grid`] +
+/// per-cluster computation (`build_coverage_grid` +
 /// [`detect_for_cluster_with_grid`]), so the cluster's sections equal what the
 /// batch would emit for it. Below `min_activities` the cluster emits nothing,
 /// matching the batch's per-cluster gate.
@@ -703,6 +765,13 @@ fn recompute_cluster(
     cluster.retain_members(|id| lookup.contains_key(id));
     if cluster.member_ids.len() < config.min_activities as usize {
         cluster.sections.clear();
+        // No grid is cut, so the latitude is the one the grid would take,
+        // which is the cluster's answer when the next member joins it.
+        cluster.ref_lat = super::mean_projection_lat(
+            cluster.member_ids.iter().map(|id| lookup[id.as_str()].0),
+            tun,
+        );
+        cluster.ref_lat_current = !cluster.member_ids.is_empty();
         return Vec::new();
     }
 
@@ -721,6 +790,7 @@ fn recompute_cluster(
         cell_size,
         tun,
         leaves,
+        None,
     );
     phase!("grid", t_grid);
     let ref_lat = coverage.ref_lat;
@@ -744,6 +814,7 @@ fn recompute_cluster(
     phase!("detect", t_detect);
     cluster.member_ids = members;
     cluster.ref_lat = ref_lat;
+    cluster.ref_lat_current = true;
     cluster.sections = sections;
     cluster.grid = Some(coverage);
     records
