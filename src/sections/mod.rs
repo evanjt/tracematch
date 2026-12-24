@@ -21,13 +21,13 @@ mod rtree;
 mod traces;
 mod unified;
 
-use crate::GpsPoint;
 use crate::matching::calculate_route_distance;
+use crate::{GpsPoint, TrackView};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 // Re-export internal utilities for use across submodules
-pub(crate) use consensus::compute_consensus_polyline;
+pub use consensus::compute_consensus_polyline;
 pub use consensus::{ConsensusResult, TraceKey};
 pub use interestingness::{
     Candidate as RankCandidate, Enrichment, Member as RankMember, Outing as RankOuting,
@@ -44,8 +44,8 @@ pub use portions::{
 };
 pub use rtree::{IndexedPoint, build_rtree};
 pub use traces::{
-    extract_activity_passes, extract_activity_trace, extract_all_activity_traces,
-    longest_pass_per_activity,
+    extract_activity_passes, extract_activity_trace, extract_all_activity_pass_slices,
+    extract_all_activity_traces, longest_pass_per_activity,
 };
 // Assign-once identity + hysteresis: pure decision layer over the churny
 // batch catalogue. tracematch decides which candidate inherits which prior id;
@@ -290,7 +290,7 @@ pub fn dominant_sport(activity_ids: &[String], sport_types: &HashMap<String, Str
 pub(crate) fn process_cluster_with(
     passes: &[Pass<'_>],
     sport_type: &str,
-    track_map: &HashMap<&str, &[GpsPoint]>,
+    track_map: &HashMap<&str, TrackView>,
     config: &SectionConfig,
     medoid: Option<MedoidCtx<'_>>,
     fresh: &mut MedoidFresh,
@@ -339,8 +339,8 @@ pub(crate) fn process_cluster_with(
         .iter()
         .map(|p| (p.latitude.to_bits(), p.longitude.to_bits()))
         .collect();
-    let other_passes: Vec<Vec<GpsPoint>> =
-        extract_all_activity_traces(&activity_id_vec, &representative_polyline, track_map)
+    let other_passes: Vec<TrackView> =
+        extract_all_activity_pass_slices(&activity_id_vec, &representative_polyline, track_map)
             .into_iter()
             .filter(|((id, _), pass)| {
                 *id != representative_id
@@ -544,7 +544,7 @@ mod process_cluster_tests {
     fn process_cluster(
         passes: &[Pass<'_>],
         sport_type: &str,
-        track_map: &HashMap<&str, &[GpsPoint]>,
+        track_map: &HashMap<&str, TrackView>,
         config: &SectionConfig,
     ) -> Option<FrequentSection> {
         process_cluster_with(
@@ -576,10 +576,10 @@ mod process_cluster_tests {
         let middle = line(0.0);
         let north = line(10.0);
         let south = line(-10.0);
-        let track_map: HashMap<&str, &[GpsPoint]> = [
-            ("middle", middle.as_slice()),
-            ("north", north.as_slice()),
-            ("south", south.as_slice()),
+        let track_map: HashMap<&str, TrackView> = [
+            ("middle", middle.as_slice().into()),
+            ("north", north.as_slice().into()),
+            ("south", south.as_slice().into()),
         ]
         .into_iter()
         .collect();
@@ -617,7 +617,7 @@ mod process_cluster_tests {
             .collect()
     }
 
-    fn run(passes: &[Pass<'_>], track_map: &HashMap<&str, &[GpsPoint]>) -> FrequentSection {
+    fn run(passes: &[Pass<'_>], track_map: &HashMap<&str, TrackView>) -> FrequentSection {
         process_cluster(passes, "Ride", track_map, &SectionConfig::default())
             .expect("the cluster yields a section")
     }
@@ -636,8 +636,8 @@ mod process_cluster_tests {
         track.extend(line(0.0));
         track.extend(return_leg());
         track.extend(line(-40.0));
-        let track_map: HashMap<&str, &[GpsPoint]> =
-            [("laps", track.as_slice())].into_iter().collect();
+        let track_map: HashMap<&str, TrackView> =
+            [("laps", track.as_slice().into())].into_iter().collect();
 
         let lap = |n: usize| (2 * n * lap_len, 2 * n * lap_len + lap_len);
         let passes = [
@@ -673,10 +673,10 @@ mod process_cluster_tests {
         let mut two_pass = line(-40.0);
         two_pass.extend(return_leg());
         two_pass.extend(line(0.0));
-        let track_map: HashMap<&str, &[GpsPoint]> = [
-            ("anchor", anchor.as_slice()),
-            ("third", third.as_slice()),
-            ("two_pass", two_pass.as_slice()),
+        let track_map: HashMap<&str, TrackView> = [
+            ("anchor", anchor.as_slice().into()),
+            ("third", third.as_slice().into()),
+            ("two_pass", two_pass.as_slice().into()),
         ]
         .into_iter()
         .collect();

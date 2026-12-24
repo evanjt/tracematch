@@ -40,7 +40,7 @@ struct Activity {
     points: Vec<GpsPoint>,
     /// Per-point time offsets in seconds, parallel to `points`; empty
     /// when any point lacks a timestamp. Feeds the lift velocity veto.
-    seconds: Vec<f64>,
+    seconds: Vec<u32>,
 }
 
 /// Seconds since epoch zero from a per-trkpt `<time>` line. Corpus
@@ -58,7 +58,7 @@ fn point_seconds(trimmed: &str) -> Option<f64> {
 /// Parse a GPX file capturing lat/lon, the `<ele>` that follows each
 /// trkpt on the next line, each point's `<time>` offset, and the
 /// metadata `<time>` as the activity date.
-fn load_gpx_full(path: &Path) -> (Vec<GpsPoint>, Vec<f64>, String) {
+fn load_gpx_full(path: &Path) -> (Vec<GpsPoint>, Vec<u32>, String) {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(_) => return (Vec::new(), Vec::new(), String::new()),
@@ -123,7 +123,11 @@ fn load_gpx_full(path: &Path) -> (Vec<GpsPoint>, Vec<f64>, String) {
         times.push(None);
     }
     let seconds = if !times.is_empty() && times.iter().all(Option::is_some) {
-        times.into_iter().flatten().collect()
+        times
+            .into_iter()
+            .flatten()
+            .map(|s| s.round() as u32)
+            .collect()
     } else {
         Vec::new()
     };
@@ -1176,11 +1180,11 @@ fn main() {
     // rule can be eyeballed.
     if let Some(ref out) = out_dir {
         std::fs::create_dir_all(out).ok();
-        let track_view: Vec<(&str, &[GpsPoint])> = activities
+        let track_view: Vec<(&str, tracematch::TrackView)> = activities
             .iter()
-            .map(|a| (a.id.as_str(), a.points.as_slice()))
+            .map(|a| (a.id.as_str(), a.points.as_slice().into()))
             .collect();
-        let secs_view: Vec<&[f64]> = activities.iter().map(|a| a.seconds.as_slice()).collect();
+        let secs_view: Vec<&[u32]> = activities.iter().map(|a| a.seconds.as_slice()).collect();
         let confirmed = tracematch::confirmed_lift_spans_tuned(
             &track_view,
             &secs_view,
@@ -1257,7 +1261,7 @@ fn main() {
             .filter(|a| *sport == "All" || a.sport == *sport)
             .map(|a| (a.id.clone(), a.points.clone()))
             .collect();
-        let seconds: Vec<&[f64]> = activities
+        let seconds: Vec<&[u32]> = activities
             .iter()
             .filter(|a| *sport == "All" || a.sport == *sport)
             .map(|a| a.seconds.as_slice())
@@ -1507,7 +1511,7 @@ fn main() {
                 .filter(in_window)
                 .map(|a| (a.id.clone(), a.points.clone()))
                 .collect();
-            let secs: Vec<&[f64]> = activities
+            let secs: Vec<&[u32]> = activities
                 .iter()
                 .filter(in_window)
                 .map(|a| a.seconds.as_slice())
@@ -2251,16 +2255,16 @@ fn main() {
             .filter(|(i, _)| i % 10 != 0)
             .map(|(_, t)| t.clone())
             .collect();
-        let all_secs: Vec<&[f64]> = activities.iter().map(|a| a.seconds.as_slice()).collect();
-        let jk_secs: Vec<&[f64]> = all_secs
+        let all_secs: Vec<&[u32]> = activities.iter().map(|a| a.seconds.as_slice()).collect();
+        let jk_secs: Vec<&[u32]> = all_secs
             .iter()
             .enumerate()
             .filter(|(i, _)| i % 10 != 0)
             .map(|(_, s)| *s)
             .collect();
-        let track_view: Vec<(&str, &[GpsPoint])> = activities
+        let track_view: Vec<(&str, tracematch::TrackView)> = activities
             .iter()
-            .map(|a| (a.id.as_str(), a.points.as_slice()))
+            .map(|a| (a.id.as_str(), a.points.as_slice().into()))
             .collect();
         // pass_window_needed values are encoded as window * 10 + needed.
         // A setter takes both sides, because two of the five athlete-facing
@@ -2555,13 +2559,13 @@ fn main() {
                 .iter()
                 .map(|a| (a.id.clone(), a.points.clone()))
                 .collect();
-            let full_secs: Vec<&[f64]> = sport_acts.iter().map(|a| a.seconds.as_slice()).collect();
+            let full_secs: Vec<&[u32]> = sport_acts.iter().map(|a| a.seconds.as_slice()).collect();
             let types = |ts: &[(String, Vec<GpsPoint>)]| -> HashMap<String, String> {
                 ts.iter()
                     .map(|(id, _)| (id.clone(), sport.to_string()))
                     .collect()
             };
-            let detect = |ts: &[(String, Vec<GpsPoint>)], ss: &[&[f64]]| -> Vec<FrequentSection> {
+            let detect = |ts: &[(String, Vec<GpsPoint>)], ss: &[&[u32]]| -> Vec<FrequentSection> {
                 tracematch::detect_batch(
                     &tracematch::DetectInput::new(ts, &types(ts))
                         .with_seconds(ss)
@@ -2636,7 +2640,7 @@ fn main() {
                 .filter(|(i, _)| i % 10 != 0)
                 .map(|(_, t)| t.clone())
                 .collect();
-            let jk_secs: Vec<&[f64]> = full_secs
+            let jk_secs: Vec<&[u32]> = full_secs
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| i % 10 != 0)

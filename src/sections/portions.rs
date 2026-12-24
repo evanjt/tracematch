@@ -5,7 +5,7 @@ use super::unified::LineMatcher;
 use super::{SectionConfig, SectionPortion};
 use crate::geo_utils::{compute_bounds, haversine_distance};
 use crate::matching::{calculate_route_distance, cumulative_distances};
-use crate::{Direction, GpsPoint};
+use crate::{Direction, GpsPoint, TrackView};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -21,7 +21,7 @@ use rayon::prelude::*;
 /// path or a pass over part of the line never counts.
 pub fn compute_activity_portions(
     representative_polyline: &[GpsPoint],
-    all_tracks: &std::collections::HashMap<&str, &[GpsPoint]>,
+    all_tracks: &std::collections::HashMap<&str, TrackView>,
     config: &SectionConfig,
 ) -> Vec<SectionPortion> {
     let candidates = portion_candidates(representative_polyline, all_tracks, config);
@@ -29,7 +29,7 @@ pub fn compute_activity_portions(
 }
 
 /// Raw bounding box of a track, `(lat0, lat1, lng0, lng1)`.
-pub(crate) fn track_bounds(track: &[GpsPoint]) -> (f64, f64, f64, f64) {
+pub(crate) fn track_bounds<'a>(track: impl Into<TrackView<'a>>) -> (f64, f64, f64, f64) {
     let b = compute_bounds(track);
     (b.min_lat, b.max_lat, b.min_lng, b.max_lng)
 }
@@ -39,7 +39,7 @@ pub(crate) fn track_bounds(track: &[GpsPoint]) -> (f64, f64, f64, f64) {
 /// the tracks that might qualify pay the point scan. Same set, same order.
 pub(crate) fn portion_candidates_bounded<'a>(
     representative_polyline: &[GpsPoint],
-    all_tracks: &std::collections::HashMap<&'a str, &[GpsPoint]>,
+    all_tracks: &std::collections::HashMap<&'a str, TrackView>,
     bounds_of: &std::collections::HashMap<&'a str, (f64, f64, f64, f64)>,
     config: &SectionConfig,
 ) -> Vec<&'a str> {
@@ -50,7 +50,7 @@ pub(crate) fn portion_candidates_bounded<'a>(
             let overlaps = bounds_of.get(*id).is_none_or(|b| {
                 b.1 >= bounds.0 && b.0 <= bounds.1 && b.3 >= bounds.2 && b.2 <= bounds.3
             });
-            overlaps && intersects_bounds(t, &bounds)
+            overlaps && intersects_bounds(**t, &bounds)
         })
         .map(|(id, _)| *id)
         .collect();
@@ -63,11 +63,11 @@ pub(crate) fn portion_candidates_bounded<'a>(
 /// same list [`compute_portions_over`] would return.
 pub(crate) fn portions_per_track(
     representative_polyline: &[GpsPoint],
-    all_tracks: &std::collections::HashMap<&str, &[GpsPoint]>,
+    all_tracks: &std::collections::HashMap<&str, TrackView>,
     ids: &[&str],
     config: &SectionConfig,
 ) -> Vec<Vec<SectionPortion>> {
-    let matcher = LineMatcher::new(representative_polyline, config);
+    let matcher = LineMatcher::new(TrackView::from(representative_polyline), config);
     let ref_tree = build_rtree(representative_polyline);
     let compute_for_activity = |activity_id: &&str| -> Vec<SectionPortion> {
         all_tracks
@@ -78,7 +78,7 @@ pub(crate) fn portions_per_track(
                     &ref_tree,
                     representative_polyline,
                     activity_id,
-                    track,
+                    *track,
                 )
             })
             .unwrap_or_default()
@@ -100,7 +100,7 @@ pub(crate) fn portions_per_track(
 /// the padded bounds can contribute no portion.
 pub(crate) fn portion_candidates<'a>(
     representative_polyline: &[GpsPoint],
-    all_tracks: &std::collections::HashMap<&'a str, &[GpsPoint]>,
+    all_tracks: &std::collections::HashMap<&'a str, TrackView>,
     config: &SectionConfig,
 ) -> Vec<&'a str> {
     let bounds = polyline_bounds(representative_polyline, config.proximity_threshold);
@@ -109,7 +109,7 @@ pub(crate) fn portion_candidates<'a>(
     // non-determinism).
     let mut candidates: Vec<&str> = all_tracks
         .iter()
-        .filter(|(_, t)| intersects_bounds(t, &bounds))
+        .filter(|(_, t)| intersects_bounds(**t, &bounds))
         .map(|(id, _)| *id)
         .collect();
     candidates.sort_unstable();
@@ -120,9 +120,9 @@ pub(crate) fn portion_candidates<'a>(
 /// detector counts them. The engine's attach, rematch and reference paths
 /// count with this, so a lap counts once, a brush never, and a stored row
 /// agrees with what a fresh detect over the same pool would write.
-pub fn track_portions(
+pub fn track_portions<'t>(
     activity_id: &str,
-    track: &[GpsPoint],
+    track: impl Into<TrackView<'t>>,
     line: &[GpsPoint],
     config: &SectionConfig,
 ) -> Vec<SectionPortion> {
@@ -172,13 +172,18 @@ impl<'a> PreparedLine<'a> {
                     .proximity_threshold
                     .max(super::GROUND_TOL_M + lateral_m.max(0.0)),
             ),
-            matcher: LineMatcher::with_lateral_tolerance(line, config, lateral_m),
+            matcher: LineMatcher::with_lateral_tolerance(TrackView::from(line), config, lateral_m),
             ref_tree: build_rtree(line),
         })
     }
 
     /// Every qualifying pass `track` makes over the line.
-    pub fn portions(&self, activity_id: &str, track: &[GpsPoint]) -> Vec<SectionPortion> {
+    pub fn portions<'t>(
+        &self,
+        activity_id: &str,
+        track: impl Into<TrackView<'t>>,
+    ) -> Vec<SectionPortion> {
+        let track = track.into();
         if track.len() < 2 || !intersects_bounds(track, &self.bounds) {
             return Vec::new();
         }
@@ -198,7 +203,7 @@ fn passes_of(
     ref_tree: &PointIndex,
     line: &[GpsPoint],
     activity_id: &str,
-    track: &[GpsPoint],
+    track: TrackView,
 ) -> Vec<SectionPortion> {
     matcher
         .passes(track)
@@ -207,8 +212,8 @@ fn passes_of(
             activity_id: activity_id.to_string(),
             start_index: s as u32,
             end_index: e as u32,
-            distance_meters: calculate_route_distance(&track[s..e]),
-            direction: detect_direction_robust(&track[s..e], line, ref_tree),
+            distance_meters: calculate_route_distance(track.slice(s..e)),
+            direction: detect_direction_robust(track.slice(s..e), line.into(), ref_tree),
         })
         .collect()
 }
@@ -216,11 +221,11 @@ fn passes_of(
 /// Qualifying passes of the candidate tracks over the polyline.
 pub(crate) fn compute_portions_over(
     representative_polyline: &[GpsPoint],
-    all_tracks: &std::collections::HashMap<&str, &[GpsPoint]>,
+    all_tracks: &std::collections::HashMap<&str, TrackView>,
     candidates: &[&str],
     config: &SectionConfig,
 ) -> Vec<SectionPortion> {
-    let matcher = LineMatcher::new(representative_polyline, config);
+    let matcher = LineMatcher::new(TrackView::from(representative_polyline), config);
     let ref_tree = build_rtree(representative_polyline);
     let compute_for_activity = |activity_id: &&str| -> Vec<SectionPortion> {
         all_tracks
@@ -231,7 +236,7 @@ pub(crate) fn compute_portions_over(
                     &ref_tree,
                     representative_polyline,
                     activity_id,
-                    track,
+                    *track,
                 )
             })
             .unwrap_or_default()
@@ -266,7 +271,7 @@ fn polyline_bounds(line: &[GpsPoint], pad: f64) -> (f64, f64, f64, f64) {
 
 /// Whether any point of `track` falls inside `bounds`. Cheap pre-filter so
 /// a section is only matched against tracks that could reach it.
-fn intersects_bounds(track: &[GpsPoint], bounds: &(f64, f64, f64, f64)) -> bool {
+fn intersects_bounds(track: TrackView, bounds: &(f64, f64, f64, f64)) -> bool {
     track.iter().any(|p| {
         p.latitude >= bounds.0
             && p.latitude <= bounds.1
@@ -286,8 +291,8 @@ struct OverlapRun {
 /// Returns all qualifying traversals (for out-and-back, track laps, etc.).
 /// Each traversal is returned with (start_index, end_index, direction).
 /// Uses a default gap tolerance of 3 points for GPS noise.
-pub fn find_all_track_portions(
-    track: &[GpsPoint],
+pub fn find_all_track_portions<'t>(
+    track: impl Into<TrackView<'t>>,
     reference: &[GpsPoint],
     threshold: f64,
 ) -> Vec<(usize, usize, Direction)> {
@@ -297,12 +302,13 @@ pub fn find_all_track_portions(
 /// Like `find_all_track_portions`, but with a configurable gap tolerance.
 /// A lower `max_gap` (e.g. 1) produces stricter matching, useful when changing
 /// a section's reference activity to avoid including parallel roads.
-pub fn find_all_track_portions_with_gap(
-    track: &[GpsPoint],
+pub fn find_all_track_portions_with_gap<'t>(
+    track: impl Into<TrackView<'t>>,
     reference: &[GpsPoint],
     threshold: f64,
     max_gap: usize,
 ) -> Vec<(usize, usize, Direction)> {
+    let track = track.into();
     if track.is_empty() || reference.is_empty() {
         return Vec::new();
     }
@@ -311,7 +317,7 @@ pub fn find_all_track_portions_with_gap(
     let ref_length = calculate_route_distance(reference);
     portions_against(
         track,
-        reference,
+        reference.into(),
         &ref_tree,
         ref_length,
         threshold,
@@ -326,8 +332,8 @@ pub fn find_all_track_portions_with_gap(
 /// than `threshold` from every reference point: they skip the nearest query,
 /// and a wrong `true` would change the result.
 pub(crate) fn portions_against(
-    track: &[GpsPoint],
-    reference: &[GpsPoint],
+    track: TrackView,
+    reference: TrackView,
     ref_tree: &PointIndex,
     ref_length: f64,
     threshold: f64,
@@ -346,7 +352,7 @@ pub(crate) fn portions_against(
     for (i, point) in track.iter().enumerate() {
         let query = [point.latitude, point.longitude];
 
-        let is_near = !far(point)
+        let is_near = !far(&point)
             && ref_tree
                 .nearest(&query)
                 .map(|(_, distance)| distance <= threshold)
@@ -365,7 +371,7 @@ pub(crate) fn portions_against(
                 // Exclusive end: one past the last near point, as for the final run.
                 let end = i - gap_count + 1;
                 if end > start {
-                    let distance = calculate_route_distance(&track[start..end]);
+                    let distance = calculate_route_distance(track.slice(start..end));
                     runs.push(OverlapRun {
                         start_idx: start,
                         end_idx: end,
@@ -382,7 +388,7 @@ pub(crate) fn portions_against(
     if let Some(start) = current_start {
         let end = track.len() - gap_count.min(track.len() - start - 1);
         if end > start {
-            let distance = calculate_route_distance(&track[start..end]);
+            let distance = calculate_route_distance(track.slice(start..end));
             runs.push(OverlapRun {
                 start_idx: start,
                 end_idx: end,
@@ -405,8 +411,11 @@ pub(crate) fn portions_against(
             results.extend(laps);
         } else if run.distance >= min_distance {
             // Fallback: single traversal (original behaviour)
-            let direction =
-                detect_direction_robust(&track[run.start_idx..run.end_idx], reference, ref_tree);
+            let direction = detect_direction_robust(
+                track.slice(run.start_idx..run.end_idx),
+                reference,
+                ref_tree,
+            );
             results.push((run.start_idx, run.end_idx, direction));
         }
     }
@@ -420,8 +429,8 @@ pub(crate) fn portions_against(
 /// Detect direction by sampling multiple points along the track and checking
 /// their positions on the reference polyline. More robust than just comparing endpoints.
 pub(crate) fn detect_direction_robust(
-    track_portion: &[GpsPoint],
-    reference: &[GpsPoint],
+    track_portion: TrackView,
+    reference: TrackView,
     ref_tree: &PointIndex,
 ) -> Direction {
     if track_portion.len() < 3 || reference.len() < 3 {
@@ -436,7 +445,7 @@ pub(crate) fn detect_direction_robust(
 
     for i in 0..sample_count {
         let track_idx = (i * step).min(track_portion.len() - 1);
-        let point = &track_portion[track_idx];
+        let point = track_portion.at(track_idx);
         let query = [point.latitude, point.longitude];
 
         if let Some((nearest, _)) = ref_tree.nearest(&query) {
@@ -513,9 +522,9 @@ fn moving_median(values: &[usize], window: usize) -> Vec<usize> {
 /// Handles both linear sections (out-and-back) and loop sections (ovals/tracks).
 /// Returns empty if no multi-lap pattern is detected (caller should fall back).
 fn split_run_into_laps(
-    track: &[GpsPoint],
+    track: TrackView,
     run: &OverlapRun,
-    reference: &[GpsPoint],
+    reference: TrackView,
     ref_tree: &PointIndex,
     ref_length: f64,
 ) -> Vec<(usize, usize, Direction)> {
@@ -527,7 +536,7 @@ fn split_run_into_laps(
     // 1. Map each track point in run to nearest reference index
     let ref_indices: Vec<usize> = (run.start_idx..run.end_idx)
         .map(|i| {
-            let point = &track[i];
+            let point = track.at(i);
             let query = [point.latitude, point.longitude];
             ref_tree
                 .nearest(&query)
@@ -541,7 +550,7 @@ fn split_run_into_laps(
 
     // 3. Determine if reference is a loop (start ≈ end within 100m)
     let is_loop = reference.len() >= 10
-        && haversine_distance(&reference[0], &reference[reference.len() - 1]) < 100.0;
+        && haversine_distance(&reference.at(0), &reference.at(reference.len() - 1)) < 100.0;
 
     // 4. Find lap boundary positions within the smoothed array
     let boundary_positions = if is_loop {
@@ -575,10 +584,10 @@ fn split_run_into_laps(
         let track_start = run.start_idx + local_start;
         let track_end = run.start_idx + local_end;
 
-        let distance = calculate_route_distance(&track[track_start..track_end]);
+        let distance = calculate_route_distance(track.slice(track_start..track_end));
         if distance >= min_distance {
             let direction =
-                detect_direction_robust(&track[track_start..track_end], reference, ref_tree);
+                detect_direction_robust(track.slice(track_start..track_end), reference, ref_tree);
             results.push((track_start, track_end, direction));
         }
     }
@@ -650,7 +659,7 @@ fn find_linear_turning_points(smoothed: &[usize], ref_len: usize) -> Vec<usize> 
 
 /// Find lap boundaries for a loop section based on cumulative arc distance.
 /// Returns positions within the smoothed array where new laps start.
-fn find_loop_boundaries(smoothed: &[usize], reference: &[GpsPoint], ref_length: f64) -> Vec<usize> {
+fn find_loop_boundaries(smoothed: &[usize], reference: TrackView, ref_length: f64) -> Vec<usize> {
     if smoothed.len() < 5 || reference.len() < 3 {
         return Vec::new();
     }
@@ -724,7 +733,7 @@ mod tests {
         }
         let tree = build_rtree(&reference);
         assert_eq!(
-            detect_direction_robust(&track, &reference, &tree),
+            detect_direction_robust(TrackView::from(&track), TrackView::from(&reference), &tree),
             Direction::Reverse
         );
     }

@@ -32,7 +32,7 @@ struct Activity {
     sport: String,
     date: String,
     points: Vec<GpsPoint>,
-    seconds: Vec<f64>,
+    seconds: Vec<u32>,
 }
 
 /// Seconds since epoch zero from a per-trkpt `<time>` line. Corpus
@@ -50,7 +50,7 @@ fn point_seconds(trimmed: &str) -> Option<f64> {
 /// Parse a GPX file capturing lat/lon, the `<ele>` that follows each
 /// trkpt on the next line, each point's `<time>` offset, and the
 /// metadata `<time>` as the activity date.
-fn load_gpx_full(path: &Path) -> (Vec<GpsPoint>, Vec<f64>, String) {
+fn load_gpx_full(path: &Path) -> (Vec<GpsPoint>, Vec<u32>, String) {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(_) => return (Vec::new(), Vec::new(), String::new()),
@@ -115,7 +115,11 @@ fn load_gpx_full(path: &Path) -> (Vec<GpsPoint>, Vec<f64>, String) {
         times.push(None);
     }
     let seconds = if !times.is_empty() && times.iter().all(Option::is_some) {
-        times.into_iter().flatten().collect()
+        times
+            .into_iter()
+            .flatten()
+            .map(|s| s.round() as u32)
+            .collect()
     } else {
         Vec::new()
     };
@@ -345,7 +349,7 @@ fn main() {
         .iter()
         .map(|a| (a.id.clone(), a.points.clone()))
         .collect();
-    let seconds: Vec<&[f64]> = activities.iter().map(|a| a.seconds.as_slice()).collect();
+    let seconds: Vec<&[u32]> = activities.iter().map(|a| a.seconds.as_slice()).collect();
 
     let t_batch = Instant::now();
     let batch: Vec<FrequentSection> = detect_sections(&pool, &seconds, &sport_types, &config);

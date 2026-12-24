@@ -496,7 +496,7 @@ fn measure(name: &str, c: &Corpus, out_dir: &PathBuf) -> Vec<Offer> {
                     let Some(t) = track_by_id.get(id.as_str()) else {
                         continue;
                     };
-                    let fresh = line.portions(id, t);
+                    let fresh = line.portions(id, *t);
                     if fresh.is_empty() {
                         without += 1;
                     } else if !fresh.iter().any(|f| {
@@ -597,7 +597,7 @@ fn measure(name: &str, c: &Corpus, out_dir: &PathBuf) -> Vec<Offer> {
             let Some(t) = track_by_id.get(id.as_str()) else {
                 continue;
             };
-            let fresh = line.portions(id, t);
+            let fresh = line.portions(id, *t);
             let stored: Vec<(u32, u32)> = s
                 .activity_portions
                 .iter()

@@ -101,11 +101,11 @@ fn tracks_out_and_back() -> Vec<(String, Vec<GpsPoint>)> {
 }
 
 fn check(tracks: Vec<(String, Vec<GpsPoint>)>) {
-    let seconds: Vec<Vec<f64>> = tracks
+    let seconds: Vec<Vec<u32>> = tracks
         .iter()
-        .map(|(_, t)| (0..t.len()).map(|i| i as f64).collect())
+        .map(|(_, t)| (0..t.len()).map(|i| i as u32).collect())
         .collect();
-    let seconds_ref: Vec<&[f64]> = seconds.iter().map(|s| s.as_slice()).collect();
+    let seconds_ref: Vec<&[u32]> = seconds.iter().map(|s| s.as_slice()).collect();
     let config = SectionConfig::default();
     let sections = detect_sections(&tracks, &seconds_ref, &HashMap::new(), &config);
     assert!(!sections.is_empty(), "the street is a section");

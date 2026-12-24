@@ -42,7 +42,7 @@ pub struct GeoTrajectory {
     /// Per-point offsets in seconds from the first fix, parallel to `points`.
     /// GeoLife timestamps are reliable, so this always populates and feeds the
     /// unified detector's velocity veto.
-    pub seconds: Vec<f64>,
+    pub seconds: Vec<u32>,
 }
 
 /// Accounting for exactly what the subset rule loaded and dropped. Printed by
@@ -285,7 +285,7 @@ pub fn load_geolife(
                 _ => {}
             }
             let stem = plt.file_stem().unwrap_or_default().to_string_lossy();
-            let offsets: Vec<f64> = secs.iter().map(|s| (s - start) as f64).collect();
+            let offsets: Vec<u32> = secs.iter().map(|s| (s - start) as u32).collect();
             out.push(GeoTrajectory {
                 id: format!("{}_{}", user, stem),
                 sport: sport.to_string(),

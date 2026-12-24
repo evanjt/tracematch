@@ -68,6 +68,10 @@ pub mod geo_utils;
 // Frequent sections detection (medoid-based algorithm for smooth polylines)
 pub mod sections;
 
+// The detector's pool held as columns rather than whole points
+pub mod track;
+pub use track::{AsTrackView, LatLng, PoolView, TrackColumns, TrackIter, TrackView};
+
 // Synthetic data generation for stress testing and benchmarking
 #[cfg(feature = "synthetic")]
 pub mod synthetic;
@@ -216,7 +220,8 @@ pub struct Bounds {
 
 impl Bounds {
     /// Create bounds from GPS points.
-    pub fn from_points(points: &[GpsPoint]) -> Option<Self> {
+    pub fn from_points<'a>(points: impl Into<TrackView<'a>>) -> Option<Self> {
+        let points = points.into();
         if points.is_empty() {
             return None;
         }

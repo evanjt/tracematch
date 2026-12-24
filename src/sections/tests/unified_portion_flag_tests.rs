@@ -60,9 +60,9 @@ fn a_lap_against_the_emitted_line_reads_reverse() {
     let track = line_north(12);
     let mut against = line_north(12);
     against.reverse();
-    let seconds: Vec<f64> = (0..8).map(|i| i as f64).collect();
-    let tracks: HashMap<&str, (&[GpsPoint], &[f64])> =
-        [("a", (track.as_slice(), seconds.as_slice()))]
+    let seconds: Vec<u32> = (0..8).map(|i| i as u32).collect();
+    let tracks: HashMap<&str, (TrackView, &[u32])> =
+        [("a", (track.as_slice().into(), seconds.as_slice()))]
             .into_iter()
             .collect();
 
@@ -111,9 +111,9 @@ fn a_row_that_leaves_the_line_and_returns_reads_its_pass() {
         }])
         .chain(back)
         .collect();
-    let seconds: Vec<f64> = (0..track.len()).map(|i| i as f64).collect();
-    let tracks: HashMap<&str, (&[GpsPoint], &[f64])> =
-        [("a", (track.as_slice(), seconds.as_slice()))]
+    let seconds: Vec<u32> = (0..track.len()).map(|i| i as u32).collect();
+    let tracks: HashMap<&str, (TrackView, &[u32])> =
+        [("a", (track.as_slice().into(), seconds.as_slice()))]
             .into_iter()
             .collect();
 
@@ -133,7 +133,7 @@ fn a_row_that_leaves_the_line_and_returns_reads_its_pass() {
 
 #[test]
 fn a_portion_the_pool_no_longer_holds_is_left_alone() {
-    let tracks: HashMap<&str, (&[GpsPoint], &[f64])> = HashMap::new();
+    let tracks: HashMap<&str, (TrackView, &[u32])> = HashMap::new();
     let mut sections = vec![section_with(
         line_north(12),
         vec![portion(0, 12, Direction::Reverse)],
@@ -154,9 +154,9 @@ fn a_portion_the_pool_no_longer_holds_is_left_alone() {
 #[test]
 fn a_portion_too_short_to_measure_keeps_its_flag() {
     let track = line_north(12);
-    let seconds: Vec<f64> = (0..8).map(|i| i as f64).collect();
-    let tracks: HashMap<&str, (&[GpsPoint], &[f64])> =
-        [("a", (track.as_slice(), seconds.as_slice()))]
+    let seconds: Vec<u32> = (0..8).map(|i| i as u32).collect();
+    let tracks: HashMap<&str, (TrackView, &[u32])> =
+        [("a", (track.as_slice().into(), seconds.as_slice()))]
             .into_iter()
             .collect();
     let mut against = line_north(12);
@@ -178,9 +178,9 @@ fn a_portion_too_short_to_measure_keeps_its_flag() {
 #[test]
 fn an_end_past_the_track_is_clamped() {
     let track = line_north(12);
-    let seconds: Vec<f64> = (0..8).map(|i| i as f64).collect();
-    let tracks: HashMap<&str, (&[GpsPoint], &[f64])> =
-        [("a", (track.as_slice(), seconds.as_slice()))]
+    let seconds: Vec<u32> = (0..8).map(|i| i as u32).collect();
+    let tracks: HashMap<&str, (TrackView, &[u32])> =
+        [("a", (track.as_slice().into(), seconds.as_slice()))]
             .into_iter()
             .collect();
     let mut against = line_north(12);
@@ -206,9 +206,9 @@ fn an_end_past_the_track_is_clamped() {
 #[test]
 fn a_section_with_no_line_is_left_alone() {
     let track = line_north(12);
-    let seconds: Vec<f64> = (0..8).map(|i| i as f64).collect();
-    let tracks: HashMap<&str, (&[GpsPoint], &[f64])> =
-        [("a", (track.as_slice(), seconds.as_slice()))]
+    let seconds: Vec<u32> = (0..8).map(|i| i as u32).collect();
+    let tracks: HashMap<&str, (TrackView, &[u32])> =
+        [("a", (track.as_slice().into(), seconds.as_slice()))]
             .into_iter()
             .collect();
 

@@ -1061,9 +1061,9 @@ fn lift_ground_forms_no_section_but_the_piste_does() {
     let tracks = shapes::lift_piste(6);
     let sections = detect(&tracks);
     dump(&sections);
-    let view: Vec<(&str, &[GpsPoint])> = tracks
+    let view: Vec<(&str, tracematch::TrackView)> = tracks
         .iter()
-        .map(|(id, pts)| (id.as_str(), pts.as_slice()))
+        .map(|(id, pts)| (id.as_str(), pts.into()))
         .collect();
     eprintln!(
         "  confirmed lift spans: {:?}",

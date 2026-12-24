@@ -33,7 +33,10 @@ fn grown(
     parent: &[Portion],
     added: &[Portion],
 ) -> (RenderLeaf, RenderLeaf) {
-    let views: Vec<(&str, &[GpsPoint])> = tracks.iter().map(|t| ("ride", t.as_slice())).collect();
+    let views: Vec<(&str, TrackView)> = tracks
+        .iter()
+        .map(|t| ("ride", t.as_slice().into()))
+        .collect();
     let nums: Vec<u32> = (0..tracks.len() as u32).collect();
     let none = vec![false; tracks.len()];
     let mut routed = none.clone();
@@ -161,7 +164,10 @@ fn contributors_crossing_the_floor_of_three_derive_the_full_scan_rows() {
 fn a_parent_with_no_kept_support_falls_back_to_the_full_scan() {
     let mut tracks = four_with_a_detour();
     tracks.push(street(1000.0, 2.0, None));
-    let views: Vec<(&str, &[GpsPoint])> = tracks.iter().map(|t| ("ride", t.as_slice())).collect();
+    let views: Vec<(&str, TrackView)> = tracks
+        .iter()
+        .map(|t| ("ride", t.as_slice().into()))
+        .collect();
     let nums: Vec<u32> = (0..tracks.len() as u32).collect();
     let mut routed = vec![false; tracks.len()];
     routed[4] = true;

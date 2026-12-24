@@ -3,8 +3,8 @@
 //! The medoid is the actual GPS trace with minimum total AMD (Average Minimum Distance)
 //! to all other traces. This ensures we return REAL GPS points, not artificial interpolations.
 
-use crate::GpsPoint;
 use crate::matching;
+use crate::{GpsPoint, TrackView};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -93,7 +93,7 @@ pub(crate) struct MedoidCtx<'a> {
 #[cfg(all(test, feature = "synthetic"))]
 pub(crate) fn select_medoid(
     passes: &[Pass<'_>],
-    track_map: &HashMap<&str, &[GpsPoint]>,
+    track_map: &HashMap<&str, TrackView>,
 ) -> (String, Vec<GpsPoint>) {
     select_medoid_with(passes, track_map, None, &mut MedoidFresh::default())
 }
@@ -103,14 +103,14 @@ pub(crate) fn select_medoid(
 /// and the comparison set and tie rule read only the canonical order.
 pub(crate) fn select_medoid_with(
     passes: &[Pass<'_>],
-    track_map: &HashMap<&str, &[GpsPoint]>,
+    track_map: &HashMap<&str, TrackView>,
     ctx: Option<MedoidCtx<'_>>,
     fresh: &mut MedoidFresh,
 ) -> (String, Vec<GpsPoint>) {
     // Every pass is its own candidate, keyed by (activity, range): the
     // medoid is weighted by traversal, so lapped ground is represented
     // by its typical revolution, not by whichever pass came first.
-    let mut candidates: Vec<(&str, usize, usize, &[GpsPoint])> = Vec::new();
+    let mut candidates: Vec<(&str, usize, usize, TrackView)> = Vec::new();
     let mut seen: HashSet<(&str, usize, usize)> = HashSet::new();
 
     for &(id, start, end) in passes {
@@ -119,7 +119,7 @@ pub(crate) fn select_medoid_with(
         {
             let end = end.min(track.len());
             if start < end {
-                candidates.push((id, start, end, &track[start..end]));
+                candidates.push((id, start, end, track.slice(start..end)));
             }
         }
     }
@@ -279,7 +279,7 @@ pub(crate) fn compute_stability(
     if trace.is_empty() || consensus.is_empty() || proximity_threshold <= 0.0 {
         return 0.0;
     }
-    let amd = average_min_distance(trace, consensus);
+    let amd = average_min_distance(TrackView::from(trace), consensus);
     if !amd.is_finite() {
         return 0.0;
     }
@@ -290,7 +290,7 @@ pub(crate) fn compute_stability(
 ///
 /// Resamples both polylines to 50 points for fair comparison,
 /// then delegates to `matching::average_min_distance` for the actual computation.
-pub(crate) fn average_min_distance(poly_a: &[GpsPoint], poly_b: &[GpsPoint]) -> f64 {
+pub(crate) fn average_min_distance(poly_a: TrackView, poly_b: &[GpsPoint]) -> f64 {
     if poly_a.is_empty() || poly_b.is_empty() {
         return f64::INFINITY;
     }
@@ -298,7 +298,7 @@ pub(crate) fn average_min_distance(poly_a: &[GpsPoint], poly_b: &[GpsPoint]) -> 
     // Resample both to same number of points for fair comparison
     let n = 50;
     let resampled_a = matching::resample_route(poly_a, n);
-    let resampled_b = matching::resample_route(poly_b, n);
+    let resampled_b = matching::resample_route(TrackView::from(poly_b), n);
 
     // Compute symmetric AMD using the canonical implementation
     let amd_a_to_b = matching::average_min_distance(&resampled_a, &resampled_b);
@@ -350,11 +350,11 @@ mod memo_tests {
             }
         }
 
-        fn track_map(&self) -> HashMap<&str, &[GpsPoint]> {
+        fn track_map(&self) -> HashMap<&str, TrackView<'_>> {
             self.ids
                 .iter()
                 .zip(&self.tracks)
-                .map(|(id, t)| (id.as_str(), t.as_slice()))
+                .map(|(id, t)| (id.as_str(), t.into()))
                 .collect()
         }
 
@@ -502,8 +502,14 @@ mod empty_sentinel_tests {
     #[test]
     fn empty_input_is_infinite_and_scores_no_stability() {
         let line = [GpsPoint::new(47.0, 8.0), GpsPoint::new(47.001, 8.0)];
-        assert_eq!(average_min_distance(&[], &line), f64::INFINITY);
-        assert_eq!(average_min_distance(&line, &[]), f64::INFINITY);
+        assert_eq!(
+            average_min_distance(TrackView::from(&[]), &line),
+            f64::INFINITY
+        );
+        assert_eq!(
+            average_min_distance(TrackView::from(&line), &[]),
+            f64::INFINITY
+        );
         assert_eq!(compute_stability(&line, &[], 50.0), 0.0);
         assert_eq!(compute_stability(&[], &line, 50.0), 0.0);
     }

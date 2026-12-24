@@ -63,7 +63,7 @@ fn plan(
         let Some(pts) = points.get(id) else { continue };
         let sport = sport_types.get(id).map(String::as_str).unwrap_or("Unknown");
         let sport = if pooled { POOLED_SPORT } else { sport };
-        route_only(&mut probe, sport, id, pts, &tun);
+        route_only(&mut probe, sport, id, TrackView::from(pts), &tun);
     }
     let mut wanted: std::collections::BTreeSet<String> =
         new_ids.iter().map(|s| s.to_string()).collect();
@@ -149,7 +149,7 @@ fn measure(areas: usize, size: usize) {
             .map(|(id, pts, _)| (id.clone(), pts.clone()))
             .collect();
         points.insert(new_id.clone(), last.1.clone());
-        let seconds: Vec<&[f64]> = pool.iter().map(|_| &[] as &[f64]).collect();
+        let seconds: Vec<&[u32]> = pool.iter().map(|_| &[] as &[u32]).collect();
         let new_refs: Vec<&str> = pool.iter().map(|(id, _)| id.as_str()).collect();
 
         let mut cache = SectionEvidenceCache::new();
@@ -173,7 +173,7 @@ fn measure(areas: usize, size: usize) {
         // resolve-set report is printed from inside the fold.
         let mut warm_pool = pool.clone();
         warm_pool.push((new_id.clone(), last.1.clone()));
-        let warm_seconds: Vec<&[f64]> = warm_pool.iter().map(|_| &[] as &[f64]).collect();
+        let warm_seconds: Vec<&[u32]> = warm_pool.iter().map(|_| &[] as &[u32]).collect();
         let _ = detect_fold(
             &mut cache.clone(),
             &folded.catalogue,

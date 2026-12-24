@@ -159,7 +159,7 @@ fn bench_component_breakdown(c: &mut Criterion) {
             group.bench_with_input(BenchmarkId::new("rtree_build", count), &count, |b, _| {
                 b.iter(|| {
                     for (_, track) in &tracks_for_rtree {
-                        build_rtree(track);
+                        build_rtree(*track);
                     }
                 });
             });

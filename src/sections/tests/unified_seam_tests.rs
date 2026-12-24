@@ -225,7 +225,7 @@ fn chain_alignment_never_cuts_a_section_under_the_minimum() {
         sec("s_b", 5, track[10..60].to_vec()),
     ];
     let portions: Vec<Vec<Portion>> = vec![vec![(0, 0, 17, 160.0)], vec![(0, 10, 60, 500.0)]];
-    let tracks = [("t", track.as_slice())];
+    let tracks = [("t", TrackView::from(&track))];
     let tun = Tunables::DEFAULT;
     let _ = unify_chain_references(
         &mut sections,

@@ -73,11 +73,11 @@ impl Ground {
             cell_size: CELL_M,
         };
         let ids: Vec<String> = (0..6).map(|t| format!("t{t}")).collect();
-        let sport_tracks: Vec<(&str, &[GpsPoint])> = self
+        let sport_tracks: Vec<(&str, TrackView)> = self
             .tracks
             .iter()
             .zip(&ids)
-            .map(|(line, id)| (id.as_str(), line.as_slice()))
+            .map(|(line, id)| (id.as_str(), line.as_slice().into()))
             .collect();
         let portions = self.portions(long_riders);
         let node = EmittedNode {

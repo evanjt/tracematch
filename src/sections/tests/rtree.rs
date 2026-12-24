@@ -1,4 +1,5 @@
 use super::*;
+use crate::GpsPoint;
 
 const LATITUDES: [f64; 3] = [0.0, 46.0, 60.0];
 

@@ -48,7 +48,7 @@
 //! All functions expect WGS84 coordinates (latitude/longitude in degrees), which is the
 //! standard used by GPS receivers and mapping services.
 
-use crate::{Bounds, GpsPoint};
+use crate::{Bounds, GpsPoint, TrackView};
 use geo::{Distance, Haversine, Point};
 
 // =============================================================================
@@ -207,7 +207,7 @@ pub fn project_onto_line(line: &[GpsPoint], at: &GpsPoint, tie: LineTie) -> Opti
 /// assert_eq!(bounds.min_lng, -0.1300);
 /// assert_eq!(bounds.max_lng, -0.1200);
 /// ```
-pub fn compute_bounds(points: &[GpsPoint]) -> Bounds {
+pub fn compute_bounds<'a>(points: impl Into<TrackView<'a>>) -> Bounds {
     Bounds::from_points(points).unwrap_or(Bounds {
         min_lat: f64::MAX,
         max_lat: f64::MIN,

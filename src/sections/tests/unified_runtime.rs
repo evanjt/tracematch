@@ -19,7 +19,7 @@ fn east_line(north_m: f64) -> Vec<GpsPoint> {
 }
 
 fn ride(id: &str, points: Vec<GpsPoint>) -> PoolTrack {
-    let seconds = (0..points.len()).map(|k| k as f64 * 2.0).collect();
+    let seconds = (0..points.len()).map(|k| k as u32 * 2).collect();
     PoolTrack {
         id: id.to_string(),
         sport: "Ride".to_string(),
@@ -187,7 +187,7 @@ fn the_runtimes_at_their_limits_are_the_batch() {
         .iter()
         .map(|t| (t.id.clone(), t.points.clone()))
         .collect();
-    let seconds: Vec<&[f64]> = tracks.iter().map(|t| t.seconds.as_slice()).collect();
+    let seconds: Vec<&[u32]> = tracks.iter().map(|t| t.seconds.as_slice()).collect();
     let sports: HashMap<String, String> = tracks
         .iter()
         .map(|t| (t.id.clone(), t.sport.clone()))
@@ -236,7 +236,7 @@ fn the_timed_resample_and_its_count_follow_the_plain_one() {
         vec![at_m(0.0, 0.0), at_m(0.0, 0.0)],
     ];
     for line in &lines {
-        let seconds: Vec<f64> = (0..line.len()).map(|k| k as f64 * 3.0).collect();
+        let seconds: Vec<u32> = (0..line.len()).map(|k| k as u32 * 3).collect();
         for step in [7.0, 33.0, 50.0, 1_000.0, 0.0, -1.0] {
             let plain = resample_by_arc(line, step);
             let (points, secs) = resample_by_arc_timed(line, &seconds, step);

@@ -16,7 +16,8 @@ fn track(lat: f64, lng: f64) -> Vec<GpsPoint> {
 fn clusters_tied_on_a_corner_order_by_lowest_member() {
     let a = track(46.0, 7.0);
     let b = track(46.0, 7.5);
-    let tracks: Vec<(&str, &[GpsPoint])> = vec![("a", &a), ("b", &b)];
+    let tracks: Vec<(&str, TrackView)> =
+        vec![("a", TrackView::from(&a)), ("b", TrackView::from(&b))];
 
     let first = geo_clusters(&tracks, 50.0);
     for _ in 0..20 {

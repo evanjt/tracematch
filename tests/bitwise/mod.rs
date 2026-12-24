@@ -34,7 +34,8 @@ use baseline::Band;
 
 use tracematch::sections::FrequentSection;
 use tracematch::{
-    GpsPoint, SectionConfig, SectionEvidenceCache, SectionUpdatePolicy, Tunables,
+    GpsPoint, PoolView, SectionConfig, SectionEvidenceCache, SectionUpdatePolicy, TrackColumns,
+    TrackView, Tunables,
     sections::{DetectInput, confirmed_lift_spans_tuned, detect_fold},
 };
 
@@ -46,7 +47,7 @@ pub struct Corpus {
     /// covering every point. The lift veto judges a timed candidate by speed
     /// and an untimed one by GPS jitter, so a corpus folded without these
     /// measures a detector the app does not run.
-    pub seconds: HashMap<String, Vec<f64>>,
+    pub seconds: HashMap<String, Vec<u32>>,
 }
 
 /// How the three scenarios slice the corpus.
@@ -69,7 +70,7 @@ pub const FULL_CORPUS_SHAPE: Shape = Shape {
 pub fn single_sport(
     tracks: Vec<(String, Vec<GpsPoint>)>,
     starts: HashMap<String, i64>,
-    seconds: HashMap<String, Vec<f64>>,
+    seconds: HashMap<String, Vec<u32>>,
 ) -> Corpus {
     let sports = tracks
         .iter()
@@ -228,9 +229,19 @@ pub fn enrichment_digest(sections: &[FrequentSection]) -> u64 {
 /// The corpus seconds as the detector takes them: one slice per pool entry, in
 /// pool order, empty where a track has no stream. Built by id rather than by
 /// index because the scenarios fold prefixes of the corpus, not all of it.
-pub fn seconds_view<'a>(pool: &[(String, Vec<GpsPoint>)], c: &'a Corpus) -> Vec<&'a [f64]> {
-    pool.iter()
+pub fn seconds_view<'a, 'p>(pool: impl Into<PoolView<'p>>, c: &'a Corpus) -> Vec<&'a [u32]> {
+    pool.into()
+        .iter()
         .map(|(id, _)| c.seconds.get(id).map_or(&[][..], |s| s.as_slice()))
+        .collect()
+}
+
+/// The corpus as the engine holds its pool: each track's coordinates and
+/// elevation in columns, so the gate folds what the app folds.
+pub fn columns(c: &Corpus) -> Vec<(String, TrackColumns)> {
+    c.tracks
+        .iter()
+        .map(|(id, pts)| (id.clone(), TrackColumns::from_points(pts)))
         .collect()
 }
 
@@ -240,10 +251,10 @@ pub fn seconds_view<'a>(pool: &[(String, Vec<GpsPoint>)], c: &'a Corpus) -> Vec<
 /// equality, not banded: it is an exact count of a pure function, so any drift
 /// is a change in the veto's reach and worth failing on.
 pub fn lift_reach(c: &Corpus) -> (usize, usize) {
-    let view: Vec<(&str, &[GpsPoint])> = c
+    let view: Vec<(&str, TrackView)> = c
         .tracks
         .iter()
-        .map(|(id, pts)| (id.as_str(), pts.as_slice()))
+        .map(|(id, pts)| (id.as_str(), pts.into()))
         .collect();
     let spans = confirmed_lift_spans_tuned(&view, &seconds_view(&c.tracks, c), &Tunables::DEFAULT);
     (
@@ -274,14 +285,15 @@ fn cold_work_lines(_: &SectionEvidenceCache) -> Vec<(&'static str, u64)> {
     Vec::new()
 }
 
-pub fn fold(
+pub fn fold<'p>(
     cache: &mut SectionEvidenceCache,
     existing: &[FrequentSection],
-    pool: &[(String, Vec<GpsPoint>)],
+    pool: impl Into<PoolView<'p>>,
     new_ids: &[&str],
     c: &Corpus,
     config: &SectionConfig,
 ) -> Vec<FrequentSection> {
+    let pool = pool.into();
     detect_fold(
         cache,
         existing,
@@ -319,6 +331,9 @@ pub fn run(c: &Corpus, shape: Shape, band: Band, golden_path: &Path) {
     println!("lift veto: {lift_spans} confirmed spans, {lift_points} points excluded");
     lines.push(format!("L {lift_spans} {lift_points}"));
 
+    // Folded as columns, the shape the engine's loader hands the detector.
+    let held = columns(c);
+
     // The corpus is already in memory and stays there, so anchor here and let
     // the peak report what folding it costs on top.
     let peak = baseline::anchor_peak();
@@ -330,7 +345,7 @@ pub fn run(c: &Corpus, shape: Shape, band: Band, golden_path: &Path) {
     let all_ids: Vec<&str> = c.tracks.iter().map(|(id, _)| id.as_str()).collect();
     let t = Instant::now();
     let mut cold_cache = SectionEvidenceCache::new();
-    let cold = fold(&mut cold_cache, &[], &c.tracks, &all_ids, c, &config);
+    let cold = fold(&mut cold_cache, &[], &held, &all_ids, c, &config);
     let cold_ms = t.elapsed().as_millis() as u64;
     let cold_digest = catalogue_digest(&cold);
     let cold_enrich = enrichment_digest(&cold);
@@ -339,7 +354,7 @@ pub fn run(c: &Corpus, shape: Shape, band: Band, golden_path: &Path) {
     drop(cold);
     drop(cold_cache);
     let mut again_cache = SectionEvidenceCache::new();
-    let again = fold(&mut again_cache, &[], &c.tracks, &all_ids, c, &config);
+    let again = fold(&mut again_cache, &[], &held, &all_ids, c, &config);
     let again_work = cold_work_lines(&again_cache);
     drop(again_cache);
     assert_eq!(
@@ -371,12 +386,12 @@ pub fn run(c: &Corpus, shape: Shape, band: Band, golden_path: &Path) {
         .iter()
         .map(|(id, _)| id.as_str())
         .collect();
-    let mut catalogue = fold(&mut cache, &[], &c.tracks[..split], &head_ids, c, &config);
+    let mut catalogue = fold(&mut cache, &[], &held[..split], &head_ids, c, &config);
     lines.push(format!("B_cold {:016x}", catalogue_digest(&catalogue)));
     lines.push(format!("E_B_cold {:016x}", enrichment_digest(&catalogue)));
     let mut add_ms: Vec<u64> = Vec::new();
     for i in 0..shape.warm_adds {
-        let pool = &c.tracks[..split + i + 1];
+        let pool = &held[..split + i + 1];
         let new_id = [c.tracks[split + i].0.as_str()];
         let existing = catalogue.clone();
         let t = Instant::now();
@@ -406,7 +421,7 @@ pub fn run(c: &Corpus, shape: Shape, band: Band, golden_path: &Path) {
     let base = fold(
         &mut cache,
         &[],
-        &c.tracks[..shape.bulk_base],
+        &held[..shape.bulk_base],
         &base_ids,
         c,
         &config,
@@ -416,7 +431,7 @@ pub fn run(c: &Corpus, shape: Shape, band: Band, golden_path: &Path) {
         .map(|(id, _)| id.as_str())
         .collect();
     let t = Instant::now();
-    let bulk = fold(&mut cache, &base, &c.tracks, &rest_ids, c, &config);
+    let bulk = fold(&mut cache, &base, &held, &rest_ids, c, &config);
     let bulk_ms = t.elapsed().as_millis() as u64;
     println!(
         "C bulk {} over {}: {} sections, {bulk_ms} ms",

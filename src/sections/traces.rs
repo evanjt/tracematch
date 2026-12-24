@@ -5,8 +5,8 @@ use rayon::prelude::*;
 
 use super::consensus::TraceKey;
 use super::rtree::{PointIndex, build_rtree};
-use crate::GpsPoint;
 use crate::geo_utils::compute_bounds;
+use crate::{GpsPoint, TrackView};
 
 /// Distance threshold for considering a point "on" the section (meters)
 const TRACE_PROXIMITY_THRESHOLD: f64 = 50.0;
@@ -18,11 +18,27 @@ const MIN_TRACE_POINTS: usize = 3;
 /// An out-and-back route yields two passes, a three-lap interval three.
 /// Uses R-tree for efficient O(log n) proximity lookups.
 /// Tolerates small gaps (up to 3 points) due to GPS noise.
-pub fn extract_activity_passes(
-    track: &[GpsPoint],
+pub fn extract_activity_passes<'t>(
+    track: impl Into<TrackView<'t>>,
     section_polyline: &[GpsPoint],
     polyline_tree: &PointIndex,
 ) -> Vec<Vec<GpsPoint>> {
+    let track = track.into();
+    extract_activity_pass_ranges(track, section_polyline, polyline_tree)
+        .into_iter()
+        .map(|range| track.slice(range).to_vec())
+        .collect()
+}
+
+/// The passes of [`extract_activity_passes`] as index ranges into `track`.
+/// A pass is a contiguous run of its track, so a caller that only reads one
+/// borrows the slice instead of copying it.
+pub fn extract_activity_pass_ranges<'t>(
+    track: impl Into<TrackView<'t>>,
+    section_polyline: &[GpsPoint],
+    polyline_tree: &PointIndex,
+) -> Vec<std::ops::Range<usize>> {
+    let track = track.into();
     if track.len() < MIN_TRACE_POINTS || section_polyline.len() < 2 {
         return Vec::new();
     }
@@ -46,14 +62,15 @@ pub fn extract_activity_passes(
     );
 
     // Find ALL contiguous sequences of points near the section
-    let mut sequences: Vec<Vec<GpsPoint>> = Vec::new();
-    let mut current_sequence: Vec<GpsPoint> = Vec::new();
+    let mut sequences: Vec<std::ops::Range<usize>> = Vec::new();
+    // Track index where the current sequence began, if one is open.
+    let mut start: Option<usize> = None;
     let mut gap_count = 0;
-    // Length of the current sequence up to and including its last near point.
-    let mut near_len = 0;
+    // One past the current sequence's last near point.
+    let mut near_end = 0;
     const MAX_GAP: usize = super::TRACK_GAP_POINTS;
 
-    for point in track {
+    for (i, point) in track.iter().enumerate() {
         let query = [point.latitude, point.longitude];
 
         // Use R-tree for O(log n) nearest neighbor lookup
@@ -66,34 +83,30 @@ pub fn extract_activity_passes(
                 .is_some_and(|(_, distance)| distance <= threshold_m);
 
         if is_near {
-            // Point is near section - reset gap counter
             gap_count = 0;
-            current_sequence.push(*point);
-            near_len = current_sequence.len();
+            start.get_or_insert(i);
+            near_end = i + 1;
         } else {
             gap_count += 1;
-            // Allow small gaps but still add the point if we're in a sequence
-            if gap_count <= MAX_GAP && !current_sequence.is_empty() {
-                current_sequence.push(*point);
-            } else if gap_count > MAX_GAP {
-                // End the sequence at its last near point; the trailing gap
-                // points are not part of the pass.
-                current_sequence.truncate(near_len);
-                if current_sequence.len() >= MIN_TRACE_POINTS {
-                    sequences.push(std::mem::take(&mut current_sequence));
-                } else {
-                    current_sequence.clear();
+            // Small gaps inside an open sequence stay in its range. A longer
+            // one ends it at its last near point; the trailing gap points
+            // are not part of the pass.
+            if gap_count > MAX_GAP {
+                if let Some(first) = start.take()
+                    && near_end - first >= MIN_TRACE_POINTS
+                {
+                    sequences.push(first..near_end);
                 }
                 gap_count = 0;
-                near_len = 0;
+                near_end = 0;
             }
         }
     }
 
-    // Don't forget the last sequence
-    current_sequence.truncate(near_len);
-    if current_sequence.len() >= MIN_TRACE_POINTS {
-        sequences.push(current_sequence);
+    if let Some(first) = start
+        && near_end - first >= MIN_TRACE_POINTS
+    {
+        sequences.push(first..near_end);
     }
 
     sequences
@@ -102,12 +115,12 @@ pub fn extract_activity_passes(
 /// The single pass that best represents a track's run over a section:
 /// the longest. Map rendering wants one line, because a LineString over
 /// several passes draws a closing straight line between them.
-pub fn extract_activity_trace(
-    track: &[GpsPoint],
+pub fn extract_activity_trace<'t>(
+    track: impl Into<TrackView<'t>>,
     section_polyline: &[GpsPoint],
     polyline_tree: &PointIndex,
 ) -> Vec<GpsPoint> {
-    extract_activity_passes(track, section_polyline, polyline_tree)
+    extract_activity_passes(track.into(), section_polyline, polyline_tree)
         .into_iter()
         .max_by_key(|seq| seq.len())
         .unwrap_or_default()
@@ -124,7 +137,7 @@ pub fn extract_activity_trace(
 pub fn extract_all_activity_traces(
     activity_ids: &[String],
     section_polyline: &[GpsPoint],
-    track_map: &std::collections::HashMap<&str, &[GpsPoint]>,
+    track_map: &std::collections::HashMap<&str, TrackView>,
 ) -> Vec<(TraceKey, Vec<GpsPoint>)> {
     let polyline_tree = build_rtree(section_polyline);
 
@@ -149,13 +162,45 @@ pub fn extract_all_activity_traces(
     traces
 }
 
+/// [`extract_all_activity_traces`] with each pass borrowed from its track.
+/// Same order and keys, and no point is copied.
+pub fn extract_all_activity_pass_slices<'a>(
+    activity_ids: &[String],
+    section_polyline: &[GpsPoint],
+    track_map: &std::collections::HashMap<&str, TrackView<'a>>,
+) -> Vec<(TraceKey, TrackView<'a>)> {
+    let polyline_tree = build_rtree(section_polyline);
+    let slices_for = |activity_id: &String| -> Vec<(TraceKey, TrackView<'a>)> {
+        let Some(&track) = track_map.get(activity_id.as_str()) else {
+            return Vec::new();
+        };
+        extract_activity_pass_ranges(track, section_polyline, &polyline_tree)
+            .into_iter()
+            .filter(|range| !range.is_empty())
+            .enumerate()
+            .map(|(i, range)| ((activity_id.clone(), i as u32), track.slice(range)))
+            .collect()
+    };
+
+    #[cfg(feature = "parallel")]
+    let slices = activity_ids
+        .par_iter()
+        .flat_map_iter(|id| slices_for(id).into_iter())
+        .collect();
+
+    #[cfg(not(feature = "parallel"))]
+    let slices = activity_ids.iter().flat_map(slices_for).collect();
+
+    slices
+}
+
 fn passes_for(
     activity_id: &str,
     section_polyline: &[GpsPoint],
     polyline_tree: &PointIndex,
-    track_map: &std::collections::HashMap<&str, &[GpsPoint]>,
+    track_map: &std::collections::HashMap<&str, TrackView>,
 ) -> Vec<(TraceKey, Vec<GpsPoint>)> {
-    let Some(track) = track_map.get(activity_id) else {
+    let Some(&track) = track_map.get(activity_id) else {
         return Vec::new();
     };
     extract_activity_passes(track, section_polyline, polyline_tree)
@@ -209,7 +254,7 @@ mod tests {
         let passes = extract_activity_passes(&track, &section, &tree);
         assert_eq!(passes.len(), 2, "an out and back crosses the section twice");
 
-        let track_map = std::collections::HashMap::from([("act", track.as_slice())]);
+        let track_map = std::collections::HashMap::from([("act", TrackView::from(&track))]);
         let traces = extract_all_activity_traces(&["act".to_string()], &section, &track_map);
         assert_eq!(
             traces.iter().map(|(key, _)| key.1).collect::<Vec<_>>(),
@@ -221,6 +266,26 @@ mod tests {
             1,
             "the collapse adapter serves callers that draw a single line"
         );
+    }
+
+    #[test]
+    fn borrowed_passes_are_the_copied_passes() {
+        let section = line(46.0, 46.005);
+        let mut track = line(45.99, 46.006);
+        track.extend(line(46.006, 45.999));
+        track.extend(line(46.001, 46.004));
+        let track_map = std::collections::HashMap::from([("act", TrackView::from(&track))]);
+        let ids = ["act".to_string(), "missing".to_string()];
+
+        let copied = extract_all_activity_traces(&ids, &section, &track_map);
+        let borrowed = extract_all_activity_pass_slices(&ids, &section, &track_map);
+
+        assert!(copied.len() >= 2);
+        assert_eq!(copied.len(), borrowed.len());
+        for ((copy_key, copy), (borrow_key, borrow)) in copied.iter().zip(&borrowed) {
+            assert_eq!(copy_key, borrow_key);
+            assert_eq!(*copy, borrow.to_vec());
+        }
     }
 
     fn near_section(p: &GpsPoint, section: &[GpsPoint]) -> bool {

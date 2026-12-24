@@ -1,7 +1,7 @@
 //! Cell grid the unified detector rasterises tracks onto.
 
-use crate::GpsPoint;
 use crate::geo_utils::haversine_distance;
+use crate::{GpsPoint, TrackView};
 use std::collections::HashSet;
 
 /// Cell grid converting lat/lng ↔ integer cell indices.
@@ -115,7 +115,7 @@ pub(super) fn bresenham_iter(
 /// positive only its positivity decides a run, so steps that cannot
 /// change that are not measured. No caller reads the value.
 pub(super) fn runs_in_cells<S: std::hash::BuildHasher>(
-    pts: &[GpsPoint],
+    pts: TrackView,
     cell_set: &HashSet<(i32, i32), S>,
     grid: &CellGrid,
 ) -> Vec<(usize, usize, f64)> {
@@ -140,8 +140,8 @@ pub(super) fn runs_in_cells<S: std::hash::BuildHasher>(
             if current_start.is_none() {
                 current_start = Some(i);
                 current_dist = 0.0;
-            } else if i > 0 && (current_dist == 0.0 || !step_is_finite(&pts[i - 1], p)) {
-                current_dist += haversine_distance(&pts[i - 1], p);
+            } else if i > 0 && (current_dist == 0.0 || !step_is_finite(&pts.at(i - 1), &p)) {
+                current_dist += haversine_distance(&pts.at(i - 1), &p);
             }
         } else if let Some(s) = current_start {
             if current_dist > 0.0 {

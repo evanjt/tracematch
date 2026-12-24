@@ -25,9 +25,9 @@ fn laps(north: usize, south: usize) -> Vec<(String, Vec<GpsPoint>)> {
         .collect()
 }
 
-fn lookup(laps: &[(String, Vec<GpsPoint>)]) -> HashMap<&str, (&[GpsPoint], &[f64])> {
+fn lookup(laps: &[(String, Vec<GpsPoint>)]) -> HashMap<&str, (TrackView<'_>, &[u32])> {
     laps.iter()
-        .map(|(id, pts)| (id.as_str(), (pts.as_slice(), &[][..])))
+        .map(|(id, pts)| (id.as_str(), (pts.into(), &[][..])))
         .collect()
 }
 

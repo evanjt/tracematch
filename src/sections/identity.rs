@@ -125,9 +125,9 @@ pub fn resample_by_arc(line: &[GpsPoint], step_m: f64) -> Vec<GpsPoint> {
 /// detect input says a track has no time stream.
 pub(crate) fn resample_by_arc_timed(
     line: &[GpsPoint],
-    seconds: &[f64],
+    seconds: &[u32],
     step_m: f64,
-) -> (Vec<GpsPoint>, Vec<f64>) {
+) -> (Vec<GpsPoint>, Vec<u32>) {
     if seconds.len() != line.len() {
         return (resample_by_arc(line, step_m), Vec::new());
     }
@@ -138,7 +138,9 @@ pub(crate) fn resample_by_arc_timed(
     let mut secs = vec![seconds[0]];
     arc_stations(line, step_m, |i, t| {
         points.push(between(line, i, t));
-        secs.push(seconds[i] + (seconds[i + 1] - seconds[i]) * t);
+        let (a, b) = (f64::from(seconds[i]), f64::from(seconds[i + 1]));
+        // Whole seconds are what is stored, so an interpolated one rounds back to that grid.
+        secs.push((a + (b - a) * t).round() as u32);
     });
     let last = line.len() - 1;
     if points.last() != Some(&line[last]) {

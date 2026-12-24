@@ -34,7 +34,7 @@ struct Activity {
     sport: String,
     date: String,
     points: Vec<GpsPoint>,
-    seconds: Vec<f64>,
+    seconds: Vec<u32>,
 }
 
 /// Seconds since epoch zero from a per-trkpt `<time>` line. Corpus
@@ -52,7 +52,7 @@ fn point_seconds(trimmed: &str) -> Option<f64> {
 /// Parse a GPX file capturing lat/lon, the `<ele>` that follows each
 /// trkpt on the next line, each point's `<time>` offset, and the
 /// metadata `<time>` as the activity date.
-fn load_gpx_full(path: &Path) -> (Vec<GpsPoint>, Vec<f64>, String) {
+fn load_gpx_full(path: &Path) -> (Vec<GpsPoint>, Vec<u32>, String) {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(_) => return (Vec::new(), Vec::new(), String::new()),
@@ -117,7 +117,11 @@ fn load_gpx_full(path: &Path) -> (Vec<GpsPoint>, Vec<f64>, String) {
         times.push(None);
     }
     let seconds = if !times.is_empty() && times.iter().all(Option::is_some) {
-        times.into_iter().flatten().collect()
+        times
+            .into_iter()
+            .flatten()
+            .map(|s| s.round() as u32)
+            .collect()
     } else {
         Vec::new()
     };
@@ -421,7 +425,7 @@ fn main() {
     let mut cache = SectionEvidenceCache::new();
     let mut catalogue: Vec<FrequentSection> = Vec::new();
     let mut pool: Vec<(String, Vec<GpsPoint>)> = Vec::with_capacity(activities.len());
-    let mut secs_owned: Vec<Vec<f64>> = Vec::with_capacity(activities.len());
+    let mut secs_owned: Vec<Vec<u32>> = Vec::with_capacity(activities.len());
 
     let mut step_ms: Vec<f64> = Vec::with_capacity(activities.len());
     let mut tot_added = 0usize;
@@ -459,7 +463,7 @@ fn main() {
             pool_epochs.insert(act.id.clone(), e);
         }
         secs_owned.push(act.seconds.clone());
-        let seconds: Vec<&[f64]> = secs_owned.iter().map(|s| s.as_slice()).collect();
+        let seconds: Vec<&[u32]> = secs_owned.iter().map(|s| s.as_slice()).collect();
         let new_ids = [act.id.as_str()];
 
         let t = Instant::now();
@@ -699,7 +703,7 @@ fn main() {
 
     // ---------------------------------------------------------- batch
     println!("\n== bulk batch over the same pool ==");
-    let seconds: Vec<&[f64]> = secs_owned.iter().map(|s| s.as_slice()).collect();
+    let seconds: Vec<&[u32]> = secs_owned.iter().map(|s| s.as_slice()).collect();
     let t_batch = Instant::now();
     let batch = detect_batch(
         &DetectInput::new(&pool, &sport_types)

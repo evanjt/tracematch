@@ -1,6 +1,6 @@
 //! R-tree indexed point types and spatial query utilities.
 
-use crate::GpsPoint;
+use crate::TrackView;
 use rstar::{AABB, PointDistance, RTree, RTreeObject};
 
 /// A GPS point with its index for R-tree queries
@@ -46,9 +46,10 @@ impl PointIndex {
 }
 
 /// Build an index using the latitude of the line being matched.
-pub fn build_rtree_at(points: &[GpsPoint], reference_latitude: f64) -> PointIndex {
+pub fn build_rtree_at<'a>(points: impl Into<TrackView<'a>>, reference_latitude: f64) -> PointIndex {
     let longitude_scale = 111_000.0 * reference_latitude.to_radians().cos();
     let indexed: Vec<IndexedPoint> = points
+        .into()
         .iter()
         .enumerate()
         .map(|(i, p)| IndexedPoint {
@@ -64,7 +65,8 @@ pub fn build_rtree_at(points: &[GpsPoint], reference_latitude: f64) -> PointInde
 }
 
 /// Build an index in metres for a line's own points.
-pub fn build_rtree(points: &[GpsPoint]) -> PointIndex {
+pub fn build_rtree<'a>(points: impl Into<TrackView<'a>>) -> PointIndex {
+    let points = points.into();
     let reference_latitude = points.first().map_or(0.0, |point| point.latitude);
     build_rtree_at(points, reference_latitude)
 }

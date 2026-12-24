@@ -15,7 +15,6 @@ mod bitwise;
 mod corpus;
 
 use bitwise::{Corpus, FULL_CORPUS_SHAPE, baseline::Band};
-use tracematch::GpsPoint;
 
 const CORPUS: &str = "fullcorpus";
 const GOLDEN: &str = "_bitwise_golden.txt";
@@ -85,10 +84,10 @@ fn the_corpus_this_gate_folds_can_exercise_the_lift_veto() {
     // Both readings, because the difference is the whole reason the streams
     // are loaded. The untimed one is what the gate measured before the streams
     // reached it; a corpus where they agree is not testing the velocity veto.
-    let view: Vec<(&str, &[GpsPoint])> = c
+    let view: Vec<(&str, tracematch::TrackView)> = c
         .tracks
         .iter()
-        .map(|(id, pts)| (id.as_str(), pts.as_slice()))
+        .map(|(id, pts)| (id.as_str(), pts.into()))
         .collect();
     let untimed = tracematch::sections::confirmed_lift_spans_tuned(
         &view,

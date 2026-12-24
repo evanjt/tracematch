@@ -18,8 +18,9 @@
 //! reference point, so the cost is O(T × P log P) where T = traces and
 //! P = reference points.
 
-use super::rtree::{PointIndex, build_rtree_at};
+use super::rtree::build_rtree_at;
 use crate::GpsPoint;
+use crate::track::AsTrackView;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -41,11 +42,19 @@ pub struct ConsensusResult {
 /// Measure how closely `all_traces` agree with `reference`: spread, per-point
 /// density and confidence. The returned polyline is the weighted centroid the
 /// module doc describes, and no section line is taken from it.
-pub fn compute_consensus_polyline(
+///
+/// The passes are measured one at a time, each with an index of its own that
+/// is dropped before the next is built, so the heap holds one pass's index
+/// rather than every pass's. Each reference point's sums are added in pass
+/// order, so the result is the same bits whatever the pool.
+pub fn compute_consensus_polyline<T>(
     reference: &[GpsPoint],
-    all_traces: &[Vec<GpsPoint>],
+    all_traces: &[T],
     proximity_threshold: f64,
-) -> ConsensusResult {
+) -> ConsensusResult
+where
+    T: AsTrackView + Sync,
+{
     if reference.is_empty() || all_traces.is_empty() {
         return ConsensusResult {
             polyline: reference.to_vec(),
@@ -56,23 +65,21 @@ pub fn compute_consensus_polyline(
         };
     }
 
-    // Build R-trees for all traces for efficient spatial queries
     let reference_latitude = reference[0].latitude;
-    #[cfg(feature = "parallel")]
-    let trace_trees: Vec<PointIndex> = all_traces
-        .par_iter()
-        .map(|trace| build_rtree_at(trace, reference_latitude))
-        .collect();
-
-    #[cfg(not(feature = "parallel"))]
-    let trace_trees: Vec<PointIndex> = all_traces
-        .iter()
-        .map(|trace| build_rtree_at(trace, reference_latitude))
-        .collect();
-
     let epsilon = 0.000001; // Small constant to avoid division by zero
 
-    // Per-point result for map-reduce consensus computation
+    // One reference point's running sums over the passes measured so far.
+    #[derive(Clone, Default)]
+    struct Accumulator {
+        weighted_lat: f64,
+        weighted_lng: f64,
+        weighted_elev: f64,
+        total_weight: f64,
+        elev_weight: f64,
+        distance_sum: f64,
+        observation_count: u32,
+    }
+
     struct PointResult {
         point: GpsPoint,
         density: u32,
@@ -80,63 +87,61 @@ pub fn compute_consensus_polyline(
         observations: u32,
     }
 
-    // Compute consensus for each reference point (parallel if feature enabled)
-    let compute_point = |ref_point: &GpsPoint| -> PointResult {
-        let ref_coords = [ref_point.latitude, ref_point.longitude];
+    let mut accumulators = vec![Accumulator::default(); reference.len()];
 
-        let mut weighted_lat = 0.0;
-        let mut weighted_lng = 0.0;
-        let mut weighted_elev = 0.0;
-        let mut total_weight = 0.0;
-        let mut elev_weight = 0.0;
-        let mut distance_sum = 0.0;
-        let mut observation_count = 0u32;
-
-        for (trace_idx, tree) in trace_trees.iter().enumerate() {
+    for trace in all_traces {
+        let trace = trace.as_view();
+        let tree = build_rtree_at(trace, reference_latitude);
+        let add_pass = |(acc, ref_point): (&mut Accumulator, &GpsPoint)| {
+            let ref_coords = [ref_point.latitude, ref_point.longitude];
             if let Some((nearest_index, dist_meters)) = tree.nearest(&ref_coords)
                 && dist_meters <= proximity_threshold
             {
-                let trace = &all_traces[trace_idx];
-                let trace_point = &trace[nearest_index];
+                let trace_point = trace.at(nearest_index);
                 let weight = 1.0 / (dist_meters + epsilon);
 
-                weighted_lat += trace_point.latitude * weight;
-                weighted_lng += trace_point.longitude * weight;
-                total_weight += weight;
-                distance_sum += dist_meters;
-                observation_count += 1;
+                acc.weighted_lat += trace_point.latitude * weight;
+                acc.weighted_lng += trace_point.longitude * weight;
+                acc.total_weight += weight;
+                acc.distance_sum += dist_meters;
+                acc.observation_count += 1;
 
                 if let Some(elev) = trace_point.elevation {
-                    weighted_elev += elev * weight;
-                    elev_weight += weight;
+                    acc.weighted_elev += elev * weight;
+                    acc.elev_weight += weight;
                 }
             }
-        }
+        };
 
-        if total_weight > 0.0 {
-            let consensus_lat = weighted_lat / total_weight;
-            let consensus_lng = weighted_lng / total_weight;
-            let consensus_elev = if elev_weight > 0.0 {
-                Some(weighted_elev / elev_weight)
+        #[cfg(feature = "parallel")]
+        accumulators
+            .par_iter_mut()
+            .zip(reference.par_iter())
+            .for_each(add_pass);
+
+        #[cfg(not(feature = "parallel"))]
+        accumulators
+            .iter_mut()
+            .zip(reference.iter())
+            .for_each(add_pass);
+    }
+
+    let to_result = |(acc, ref_point): (&Accumulator, &GpsPoint)| -> PointResult {
+        if acc.total_weight > 0.0 {
+            let consensus_elev = if acc.elev_weight > 0.0 {
+                Some(acc.weighted_elev / acc.elev_weight)
             } else {
                 ref_point.elevation
             };
-
-            let spread_sum = if observation_count > 0 {
-                distance_sum / observation_count as f64
-            } else {
-                0.0
-            };
-
             PointResult {
                 point: GpsPoint {
-                    latitude: consensus_lat,
-                    longitude: consensus_lng,
+                    latitude: acc.weighted_lat / acc.total_weight,
+                    longitude: acc.weighted_lng / acc.total_weight,
                     elevation: consensus_elev,
                 },
-                density: observation_count,
-                spread_sum,
-                observations: observation_count,
+                density: acc.observation_count,
+                spread_sum: acc.distance_sum / acc.observation_count as f64,
+                observations: acc.observation_count,
             }
         } else {
             PointResult {
@@ -147,12 +152,11 @@ pub fn compute_consensus_polyline(
             }
         }
     };
-
-    #[cfg(feature = "parallel")]
-    let point_results: Vec<PointResult> = reference.par_iter().map(compute_point).collect();
-
-    #[cfg(not(feature = "parallel"))]
-    let point_results: Vec<PointResult> = reference.iter().map(compute_point).collect();
+    let point_results: Vec<PointResult> = accumulators
+        .iter()
+        .zip(reference.iter())
+        .map(to_result)
+        .collect();
 
     // Reduce results
     let mut consensus_points = Vec::with_capacity(reference.len());
@@ -172,7 +176,7 @@ pub fn compute_consensus_polyline(
     }
 
     // Compute overall metrics
-    let observation_count = trace_trees.len() as u32;
+    let observation_count = all_traces.len() as u32;
     let average_spread = if total_point_observations > 0 {
         total_spread / (observed_points as f64)
     } else {

@@ -151,7 +151,7 @@ fn detect(trips: &[&GeoTrajectory]) -> (Vec<FrequentSection>, f64) {
     let repeat_share = repeated as f64 / tracks.len().max(1) as f64;
     let config = SectionConfig::default();
     let sections = {
-        let seconds: Vec<&[f64]> = trips.iter().map(|t| t.seconds.as_slice()).collect();
+        let seconds: Vec<&[u32]> = trips.iter().map(|t| t.seconds.as_slice()).collect();
         let start_epochs: HashMap<String, i64> = trips
             .iter()
             .filter_map(|t| day_of(&t.date).map(|d| (t.id.clone(), d * 86_400)))

@@ -262,9 +262,9 @@ impl SectionEvidenceCache {
 pub(super) fn fold_by_sport(
     cache: &mut SectionEvidenceCache,
     existing: &[FrequentSection],
-    pool: &[(String, Vec<GpsPoint>)],
+    pool: PoolView,
     new_activity_ids: &[&str],
-    seconds: &[&[f64]],
+    seconds: &[&[u32]],
     sport_types: &HashMap<String, String>,
     start_epochs: &HashMap<String, i64>,
     config: &SectionConfig,
@@ -276,12 +276,12 @@ pub(super) fn fold_by_sport(
 
     // Pool lookup: id → (points, seconds). Empty slice when a stream is absent,
     // mirroring how the batch reads a missing `seconds` entry.
-    let lookup: HashMap<&str, (&[GpsPoint], &[f64])> = pool
+    let lookup: HashMap<&str, (TrackView, &[u32])> = pool
         .iter()
         .enumerate()
         .map(|(i, (id, pts))| {
-            let secs: &[f64] = seconds.get(i).copied().unwrap_or(&[]);
-            (id.as_str(), (pts.as_slice(), secs))
+            let secs: &[u32] = seconds.get(i).copied().unwrap_or(&[]);
+            (id, (pts, secs))
         })
         .collect();
 
@@ -442,13 +442,13 @@ pub(super) fn fold_by_sport(
             recomputed.len()
         );
     }
-    let resolve_tracks: HashMap<&str, (&[GpsPoint], &[f64])> = pool
+    let resolve_tracks: HashMap<&str, (TrackView, &[u32])> = pool
         .iter()
         .enumerate()
-        .filter(|(_, (id, _))| wanted.contains(id.as_str()))
+        .filter(|(_, (id, _))| wanted.contains(id))
         .map(|(i, (id, pts))| {
-            let secs: &[f64] = seconds.get(i).copied().unwrap_or(&[]);
-            (id.as_str(), (pts.as_slice(), secs))
+            let secs: &[u32] = seconds.get(i).copied().unwrap_or(&[]);
+            (id, (pts, secs))
         })
         .collect();
     let t_resolve = web_time::Instant::now();
@@ -608,11 +608,11 @@ pub fn pool_for_fold(
 /// it. A caller that detects over a pool narrower than the cluster passes this
 /// to [`DetectInput::with_projection_lat`], and the pool cuts on the cluster's
 /// grid.
-pub fn cluster_projection_lat<'a>(
-    members: impl IntoIterator<Item = &'a [GpsPoint]>,
+pub fn cluster_projection_lat<'a, T: Into<TrackView<'a>>>(
+    members: impl IntoIterator<Item = T>,
     tun: &Tunables,
 ) -> f64 {
-    super::mean_projection_lat(members, tun)
+    super::mean_projection_lat(members.into_iter().map(Into::into), tun)
 }
 
 impl SectionEvidenceCache {
@@ -680,7 +680,7 @@ pub(super) fn route_only(
     cache: &mut SectionEvidenceCache,
     sport: &str,
     new_id: &str,
-    new_pts: &[GpsPoint],
+    new_pts: TrackView,
     tun: &Tunables,
 ) {
     let gap = tun.cluster_gap_m;
@@ -749,7 +749,7 @@ fn bridge_only(
 fn recompute_cluster(
     cluster: &mut ClusterEvidence,
     sport: &str,
-    lookup: &HashMap<&str, (&[GpsPoint], &[f64])>,
+    lookup: &HashMap<&str, (TrackView, &[u32])>,
     config: &SectionConfig,
     cell_size: f64,
     tun: &Tunables,
@@ -776,11 +776,11 @@ fn recompute_cluster(
     }
 
     let members = std::mem::take(&mut cluster.member_ids);
-    let sport_tracks: Vec<(&str, &[GpsPoint])> = members
+    let sport_tracks: Vec<(&str, TrackView)> = members
         .iter()
         .map(|id| (id.as_str(), lookup[id.as_str()].0))
         .collect();
-    let sport_seconds: Vec<&[f64]> = members.iter().map(|id| lookup[id.as_str()].1).collect();
+    let sport_seconds: Vec<&[u32]> = members.iter().map(|id| lookup[id.as_str()].1).collect();
 
     let t_grid = web_time::Instant::now();
     let coverage = build_coverage_grid_from(

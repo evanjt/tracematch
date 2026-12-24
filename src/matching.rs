@@ -6,7 +6,7 @@
 //! - Direction detection (same vs reverse)
 
 use crate::geo_utils::haversine_distance;
-use crate::{Direction, GpsPoint, MatchConfig, MatchResult, RouteSignature};
+use crate::{Direction, GpsPoint, MatchConfig, MatchResult, RouteSignature, TrackView};
 use rstar::{AABB, PointDistance, RTree, RTreeObject};
 
 /// Match percentage below which a match is labelled `Direction::Partial`
@@ -82,7 +82,7 @@ pub fn resample_for_comparison(
         config.resample_count as usize
     };
 
-    resample_route(points, target_count)
+    resample_route(TrackView::from(points), target_count)
 }
 
 /// Per-point `(lat, lng, cos lat)` in radians, the cache the nearest-vertex
@@ -359,25 +359,26 @@ pub fn amd_to_percentage(amd: f64, perfect_threshold: f64, zero_threshold: f64) 
 }
 
 /// Resample a route to have exactly n points, evenly spaced by distance.
-pub fn resample_route(points: &[GpsPoint], target_count: usize) -> Vec<GpsPoint> {
+pub fn resample_route<'a>(points: impl Into<TrackView<'a>>, target_count: usize) -> Vec<GpsPoint> {
+    let points = points.into();
     if points.len() < 2 {
         return points.to_vec();
     }
     // Calculate total distance
     let total_dist = calculate_route_distance(points);
     if total_dist == 0.0 {
-        return points[..target_count.min(points.len())].to_vec();
+        return points.slice(..target_count.min(points.len())).to_vec();
     }
 
     let step_dist = total_dist / (target_count - 1) as f64;
-    let mut resampled: Vec<GpsPoint> = vec![points[0]];
+    let mut resampled: Vec<GpsPoint> = vec![points.at(0)];
 
     let mut accumulated = 0.0;
     let mut next_threshold = step_dist;
-    let mut prev_point = &points[0];
+    let mut prev_point = points.at(0);
 
     for curr in points.iter().skip(1) {
-        let seg_dist = haversine_distance(prev_point, curr);
+        let seg_dist = haversine_distance(&prev_point, &curr);
 
         // Duplicate points contribute no distance; interpolating across them
         // would divide by zero and seed the output with NaN.
@@ -401,17 +402,18 @@ pub fn resample_route(points: &[GpsPoint], target_count: usize) -> Vec<GpsPoint>
 
     // Always include the last point
     if resampled.len() < target_count {
-        resampled.push(*points.last().unwrap());
+        resampled.push(points.last().unwrap());
     }
 
     resampled
 }
 
 /// Calculate the total distance of a route in meters.
-pub fn calculate_route_distance(points: &[GpsPoint]) -> f64 {
+pub fn calculate_route_distance<'a>(points: impl Into<TrackView<'a>>) -> f64 {
     points
-        .windows(2)
-        .map(|w| haversine_distance(&w[0], &w[1]))
+        .into()
+        .pairs()
+        .map(|[a, b]| haversine_distance(&a, &b))
         .sum()
 }
 
@@ -523,13 +525,14 @@ pub fn calculate_checkpoint_match(
 
 /// Calculate cumulative distances along a route.
 /// Returns a vector where `dist[i]` is the distance from start to point i.
-pub fn cumulative_distances(points: &[GpsPoint]) -> Vec<f64> {
+pub fn cumulative_distances<'a>(points: impl Into<TrackView<'a>>) -> Vec<f64> {
+    let points = points.into();
     let mut distances = Vec::with_capacity(points.len());
     distances.push(0.0);
 
     for i in 1..points.len() {
         let prev_dist = distances[i - 1];
-        let segment_dist = haversine_distance(&points[i - 1], &points[i]);
+        let segment_dist = haversine_distance(&points.at(i - 1), &points.at(i));
         distances.push(prev_dist + segment_dist);
     }
 

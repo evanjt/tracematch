@@ -208,12 +208,12 @@ pub fn load_tracks(
 ) -> (
     Vec<(String, Vec<GpsPoint>)>,
     HashMap<String, i64>,
-    HashMap<String, Vec<f64>>,
+    HashMap<String, Vec<u32>>,
 ) {
     let dir = dir(name);
     let dates = load_dates(&dir);
     let mut tracks: Vec<(String, Vec<GpsPoint>)> = Vec::new();
-    let mut seconds: HashMap<String, Vec<f64>> = HashMap::new();
+    let mut seconds: HashMap<String, Vec<u32>> = HashMap::new();
     for path in gpx_files(name, usize::MAX) {
         let id = path
             .file_stem()
@@ -226,7 +226,10 @@ pub fn load_tracks(
         let (pts, secs) = load_track(&path);
         if pts.len() > 1 {
             if secs.len() == pts.len() {
-                seconds.insert(id.clone(), secs);
+                seconds.insert(
+                    id.clone(),
+                    secs.into_iter().map(|s| s.round() as u32).collect(),
+                );
             }
             tracks.push((id, pts));
         }

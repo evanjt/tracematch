@@ -168,12 +168,17 @@ pub fn detect_sections(
     let tracks: Vec<(String, Vec<tracematch::GpsPoint>)> =
         serde_json::from_str(tracks_json).map_err(|e| JsError::new(&e.to_string()))?;
 
-    let seconds_owned: Vec<Vec<f64>> = if seconds_json.is_empty() || seconds_json == "[]" {
+    let seconds_owned: Vec<Vec<u32>> = if seconds_json.is_empty() || seconds_json == "[]" {
         Vec::new()
     } else {
-        serde_json::from_str(seconds_json).map_err(|e| JsError::new(&e.to_string()))?
+        // Callers may send fractional offsets, the detector reads whole seconds.
+        let rows: Vec<Vec<f64>> =
+            serde_json::from_str(seconds_json).map_err(|e| JsError::new(&e.to_string()))?;
+        rows.into_iter()
+            .map(|row| row.into_iter().map(|s| s.round() as u32).collect())
+            .collect()
     };
-    let seconds: Vec<&[f64]> = seconds_owned.iter().map(|s| s.as_slice()).collect();
+    let seconds: Vec<&[u32]> = seconds_owned.iter().map(|s| s.as_slice()).collect();
 
     let sport_types: std::collections::HashMap<String, String> =
         serde_json::from_str(sport_types_json).map_err(|e| JsError::new(&e.to_string()))?;

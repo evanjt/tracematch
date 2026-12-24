@@ -259,14 +259,14 @@ fn projection_lat(tracks: &[(String, Vec<GpsPoint>)]) -> f64 {
 /// point the point of the full track it came from.
 struct Thinned {
     points: Vec<GpsPoint>,
-    seconds: Vec<f64>,
+    seconds: Vec<u32>,
     source: Vec<u32>,
 }
 
 /// `arc` interpolates a point at every `step_m` of arc length; otherwise
 /// recorded points are kept, each at least `step_m` of arc past the last
 /// kept. The first point and the last always stay.
-fn thin(track: &[GpsPoint], seconds: &[f64], step_m: f64, arc: bool) -> Thinned {
+fn thin(track: &[GpsPoint], seconds: &[u32], step_m: f64, arc: bool) -> Thinned {
     let timed = seconds.len() == track.len();
     let mut out = Thinned {
         points: Vec::new(),
@@ -276,14 +276,14 @@ fn thin(track: &[GpsPoint], seconds: &[f64], step_m: f64, arc: bool) -> Thinned 
     if track.is_empty() {
         return out;
     }
-    fn keep(out: &mut Thinned, timed: bool, p: GpsPoint, s: f64, i: usize) {
+    fn keep(out: &mut Thinned, timed: bool, p: GpsPoint, s: u32, i: usize) {
         out.points.push(p);
         if timed {
             out.seconds.push(s);
         }
         out.source.push(i as u32);
     }
-    let sec = |i: usize| if timed { seconds[i] } else { 0.0 };
+    let sec = |i: usize| if timed { seconds[i] } else { 0 };
     keep(&mut out, timed, track[0], sec(0), 0);
     let mut next_at = step_m;
     let mut run = 0.0;
@@ -300,7 +300,8 @@ fn thin(track: &[GpsPoint], seconds: &[f64], step_m: f64, arc: bool) -> Thinned 
                         w[0].latitude + (w[1].latitude - w[0].latitude) * t,
                         w[0].longitude + (w[1].longitude - w[0].longitude) * t,
                     ),
-                    sec(i) + (sec(i + 1) - sec(i)) * t,
+                    (f64::from(sec(i)) + (f64::from(sec(i + 1)) - f64::from(sec(i))) * t).round()
+                        as u32,
                     if t >= 1.0 { i + 1 } else { i },
                 );
                 last_kept = if t >= 1.0 { i + 1 } else { i };
@@ -561,7 +562,7 @@ fn a_narrow_pool_against_the_fold_on_the_new_activity() {
             }
             let mut new_source: Option<Vec<u32>> = None;
             let mut tracks: Vec<(String, Vec<GpsPoint>)> = Vec::with_capacity(keep.len());
-            let mut seconds: Vec<Vec<f64>> = Vec::with_capacity(keep.len());
+            let mut seconds: Vec<Vec<u32>> = Vec::with_capacity(keep.len());
             for (id, pts) in keep {
                 let secs = c.seconds.get(id).map_or(&[][..], Vec::as_slice);
                 match step_m {
@@ -581,7 +582,7 @@ fn a_narrow_pool_against_the_fold_on_the_new_activity() {
                     }
                 }
             }
-            let view: Vec<&[f64]> = seconds.iter().map(Vec::as_slice).collect();
+            let view: Vec<&[u32]> = seconds.iter().map(Vec::as_slice).collect();
             let mut input = DetectInput::new(&tracks, &c.sports)
                 .with_seconds(&view)
                 .with_start_epochs(&c.starts);
@@ -687,7 +688,9 @@ fn a_narrow_pool_against_the_fold_on_the_new_activity() {
                         tally.lap_start_pts.push((a.0 as f64 - b.0 as f64).abs());
                         tally.lap_end_pts.push((a.1 as f64 - b.1 as f64).abs());
                         if let Some(s) = new_seconds {
-                            let time = |r: &(usize, usize)| s[r.1.min(s.len() - 1)] - s[r.0];
+                            let time = |r: &(usize, usize)| {
+                                f64::from(s[r.1.min(s.len() - 1)]) - f64::from(s[r.0])
+                            };
                             tally.lap_dt_s.push((time(a) - time(b)).abs());
                         }
                     }

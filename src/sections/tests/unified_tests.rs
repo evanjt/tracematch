@@ -77,7 +77,7 @@ fn near_by_every_segment(index: &SegmentIndex, q: (f64, f64)) -> bool {
 fn segment_index_near_matches_measuring_every_segment() {
     let line = winding_line(400);
     let tol = 12.0;
-    let index = SegmentIndex::new(&line, line[0].latitude, tol);
+    let index = SegmentIndex::new(TrackView::from(&line), line[0].latitude, tol);
     let mut checked = 0;
     for w in line.windows(2) {
         let (a, b) = (index.xy(&w[0]), index.xy(&w[1]));
@@ -117,7 +117,7 @@ fn segment_index_near_matches_measuring_every_segment() {
 #[test]
 fn a_point_on_the_line_settles_in_its_own_cell() {
     let line = winding_line(2000);
-    let index = SegmentIndex::new(&line, line[0].latitude, 12.0);
+    let index = SegmentIndex::new(TrackView::from(&line), line[0].latitude, 12.0);
     NEAR_SEGMENT_TESTS.with(|n| n.set(0));
     for p in &line {
         assert!(index.near(p));
@@ -138,14 +138,15 @@ fn simple_pass_ranges_by_full_probe(
     let mut visited = CellMap::default();
     let mut base = 0usize;
     while base + 1 < pts.len() {
-        let (s, e) = simple_pass_range(&pts[base..], fine, tun, &mut visited);
+        let (s, e) = simple_pass_range(TrackView::from(&pts[base..]), fine, tun, &mut visited);
         if e <= s + 1 {
             break;
         }
         let next = (base + s, base + e);
         match out.last_mut() {
             Some(prev) => {
-                let reach = RunReach::new(&pts[next.0..next.1], ref_lat, GROUND_TOL_M);
+                let reach =
+                    RunReach::new(TrackView::from(&pts[next.0..next.1]), ref_lat, GROUND_TOL_M);
                 let prev_pts = &pts[prev.0..prev.1];
                 let covered = prev_pts.iter().filter(|p| reach.near(p)).count();
                 if 2 * covered >= prev_pts.len() {
@@ -202,12 +203,16 @@ fn ride_with_false_cuts(spurs: usize, seed: u64) -> Vec<GpsPoint> {
 #[test]
 fn candidate_probing_keeps_every_range() {
     let line = sampled(&[(0.0, 0.0), (500.0, 0.0)]);
-    let matcher = LineMatcher::new(&line, &SectionConfig::default());
+    let matcher = LineMatcher::new(TrackView::from(&line), &SectionConfig::default());
     let mut kept = 0;
     let mut rejoined = 0;
     for seed in 0..12 {
         let track = ride_with_false_cuts(60 + 10 * seed as usize, seed);
-        let got = simple_pass_ranges(&track, &matcher.pass_grid, &Tunables::DEFAULT);
+        let got = simple_pass_ranges(
+            TrackView::from(&track),
+            &matcher.pass_grid,
+            &Tunables::DEFAULT,
+        );
         let want = simple_pass_ranges_by_full_probe(&track, &matcher.pass_grid, &Tunables::DEFAULT);
         assert_eq!(got, want, "seed {seed}");
         kept += got.len();
@@ -224,10 +229,14 @@ fn candidate_probing_keeps_every_range() {
 #[test]
 fn covering_work_does_not_grow_with_the_pass() {
     let line = sampled(&[(0.0, 0.0), (500.0, 0.0)]);
-    let matcher = LineMatcher::new(&line, &SectionConfig::default());
+    let matcher = LineMatcher::new(TrackView::from(&line), &SectionConfig::default());
     let track = ride_with_false_cuts(600, 7);
     COVERS_PROBES.with(|n| n.set(0));
-    let got = simple_pass_ranges(&track, &matcher.pass_grid, &Tunables::DEFAULT);
+    let got = simple_pass_ranges(
+        TrackView::from(&track),
+        &matcher.pass_grid,
+        &Tunables::DEFAULT,
+    );
     let probes = COVERS_PROBES.with(std::cell::Cell::get);
     eprintln!(
         "points {} ranges {} probes {probes}",
@@ -267,7 +276,7 @@ fn fold_one(pts: &[GpsPoint], ref_lat: f64) -> (CellMap<TrackSet>, CellMap<FastM
         &mut Default::default(),
         &mut cell_passes,
         0,
-        pts,
+        TrackView::from(pts),
         &[(0, pts.len() - 1)],
         &tun,
     );
@@ -323,10 +332,12 @@ fn an_outing_weaving_across_a_line_runs_no_stretch_of_it() {
         sampled(&[(1100.0, 0.0), (-100.0, 0.0)]),
     ];
     let config = SectionConfig::default();
-    let matcher = LineMatcher::new(&line, &config);
+    let matcher = LineMatcher::new(TrackView::from(&line), &config);
     let reach_of = |tracks: &[Vec<GpsPoint>]| {
-        let named: Vec<(&str, &[GpsPoint])> =
-            tracks.iter().map(|t| ("outing", t.as_slice())).collect();
+        let named: Vec<(&str, TrackView)> = tracks
+            .iter()
+            .map(|t| ("outing", t.as_slice().into()))
+            .collect();
         let portions: Vec<Portion> = tracks
             .iter()
             .enumerate()
@@ -334,7 +345,7 @@ fn an_outing_weaving_across_a_line_runs_no_stretch_of_it() {
             .collect();
         let epochs: Vec<Option<i64>> = (0..tracks.len()).map(|t| Some(t as i64 * 86_400)).collect();
         ContributorReach::new(&portions, &named, 46.5).floor_stretch(
-            &line,
+            TrackView::from(&line),
             &epochs,
             tracks.len(),
             &config,
@@ -342,7 +353,10 @@ fn an_outing_weaving_across_a_line_runs_no_stretch_of_it() {
     };
 
     for w in &weavers {
-        assert!(matcher.passes(w).is_empty(), "a weaver counted as a pass");
+        assert!(
+            matcher.passes(TrackView::from(w)).is_empty(),
+            "a weaver counted as a pass"
+        );
     }
     let found = reach_of(&weavers);
     assert!(
@@ -351,7 +365,11 @@ fn an_outing_weaving_across_a_line_runs_no_stretch_of_it() {
     );
 
     for r in &riders {
-        assert_eq!(matcher.passes(r).len(), 1, "a rider did not count");
+        assert_eq!(
+            matcher.passes(TrackView::from(r)).len(),
+            1,
+            "a rider did not count"
+        );
     }
     assert_eq!(reach_of(&riders), Ok((0, line.len() - 1)));
 }
@@ -364,7 +382,7 @@ fn an_outing_weaving_across_a_line_runs_no_stretch_of_it() {
 #[test]
 fn an_out_and_back_counts_each_leg_as_a_pass() {
     let line = sampled(&[(0.0, 0.0), (700.0, 0.0)]);
-    let matcher = LineMatcher::new(&line, &SectionConfig::default());
+    let matcher = LineMatcher::new(TrackView::from(&line), &SectionConfig::default());
     let reps = |n: usize| {
         let mut corners = vec![(-30.0, 0.0)];
         for _ in 0..n {
@@ -373,10 +391,10 @@ fn an_out_and_back_counts_each_leg_as_a_pass() {
         sampled(&corners)
     };
     let one = reps(1);
-    let passes = matcher.passes(&one);
+    let passes = matcher.passes(TrackView::from(&one));
     assert_eq!(passes.len(), 2, "passes {passes:?}");
     assert!(passes[0].1 <= passes[1].0 + 1, "legs overlap {passes:?}");
-    assert_eq!(matcher.passes(&reps(5)).len(), 10);
+    assert_eq!(matcher.passes(TrackView::from(&reps(5))).len(), 10);
 }
 
 /// Scenario: a 198 m line, and a track that rides it end to end, comes
@@ -387,7 +405,7 @@ fn an_out_and_back_counts_each_leg_as_a_pass() {
 #[test]
 fn a_return_leg_held_with_the_ride_after_it_is_a_pass() {
     let line = sampled(&[(0.0, 0.0), (198.0, 0.0)]);
-    let matcher = LineMatcher::new(&line, &SectionConfig::default());
+    let matcher = LineMatcher::new(TrackView::from(&line), &SectionConfig::default());
     let track = sampled(&[
         (-20.0, 0.0),
         (220.0, 0.0),
@@ -396,8 +414,12 @@ fn a_return_leg_held_with_the_ride_after_it_is_a_pass() {
         (-20.0, 0.0),
         (220.0, 0.0),
     ]);
-    let cuts = simple_pass_ranges(&track, &matcher.pass_grid, &Tunables::DEFAULT);
-    let passes = matcher.passes(&track);
+    let cuts = simple_pass_ranges(
+        TrackView::from(&track),
+        &matcher.pass_grid,
+        &Tunables::DEFAULT,
+    );
+    let passes = matcher.passes(TrackView::from(&track));
     assert_eq!(cuts.len(), 2, "the splitter left {cuts:?}");
     assert_eq!(passes.len(), 3, "passes {passes:?} of cuts {cuts:?}");
     assert!(
@@ -414,7 +436,7 @@ fn a_return_leg_held_with_the_ride_after_it_is_a_pass() {
 #[test]
 fn a_whole_run_after_a_partial_approach_is_a_pass() {
     let line = sampled(&[(0.0, 0.0), (540.0, 0.0)]);
-    let matcher = LineMatcher::new(&line, &SectionConfig::default());
+    let matcher = LineMatcher::new(TrackView::from(&line), &SectionConfig::default());
     let track = sampled(&[
         (0.0, 0.0),
         (300.0, 0.0),
@@ -423,7 +445,7 @@ fn a_whole_run_after_a_partial_approach_is_a_pass() {
         (0.0, 0.0),
         (540.0, 0.0),
     ]);
-    let passes = matcher.passes(&track);
+    let passes = matcher.passes(TrackView::from(&track));
     assert_eq!(passes.len(), 1, "passes {passes:?}");
     let (s, e) = passes[0];
     assert!(
@@ -444,7 +466,7 @@ fn a_whole_run_after_a_partial_approach_is_a_pass() {
 #[test]
 fn a_walk_cut_inside_the_line_is_a_pass_where_it_runs_the_line_whole() {
     let line = sampled(&[(0.0, 0.0), (540.0, 0.0)]);
-    let matcher = LineMatcher::new(&line, &SectionConfig::default());
+    let matcher = LineMatcher::new(TrackView::from(&line), &SectionConfig::default());
     let far_end = |track: &[GpsPoint], (s, e): (usize, usize)| {
         track[s..e]
             .iter()
@@ -476,8 +498,12 @@ fn a_walk_cut_inside_the_line_is_a_pass_where_it_runs_the_line_whole() {
     ];
     for (name, corners) in walks {
         let track = sampled(&corners);
-        let cuts = simple_pass_ranges(&track, &matcher.pass_grid, &Tunables::DEFAULT);
-        let passes = matcher.passes(&track);
+        let cuts = simple_pass_ranges(
+            TrackView::from(&track),
+            &matcher.pass_grid,
+            &Tunables::DEFAULT,
+        );
+        let passes = matcher.passes(TrackView::from(&track));
         assert!(cuts.len() > 1, "{name}: the splitter left {cuts:?} whole");
         assert_eq!(
             passes.len(),
@@ -498,9 +524,9 @@ fn a_walk_cut_inside_the_line_is_a_pass_where_it_runs_the_line_whole() {
 #[test]
 fn a_turn_inside_the_corridor_yields_both_legs() {
     let line = sampled(&[(0.0, 0.0), (200.0, 0.0)]);
-    let matcher = LineMatcher::new(&line, &SectionConfig::default());
+    let matcher = LineMatcher::new(TrackView::from(&line), &SectionConfig::default());
     let track = sampled(&[(220.0, 0.0), (-15.0, 0.0), (220.0, 0.0)]);
-    let passes = matcher.passes(&track);
+    let passes = matcher.passes(TrackView::from(&track));
     assert_eq!(passes.len(), 2, "passes {passes:?}");
 }
 
@@ -559,7 +585,7 @@ fn an_out_and_back_with_legs_under_the_floor_draws_no_folded_section() {
         let sections = detect_sections(&tracks, &[], &HashMap::new(), &SectionConfig::default());
         let folded: Vec<_> = sections
             .iter()
-            .filter(|s| hairpin_turn(&s.polyline).is_some())
+            .filter(|s| hairpin_turn(TrackView::from(&s.polyline)).is_some())
             .map(|s| (s.distance_meters, s.visit_count))
             .collect();
         assert!(
@@ -584,7 +610,7 @@ fn straight_rides_keep_ground_shared_with_folded_walks() {
     let sections = detect_sections(&tracks, &[], &HashMap::new(), &SectionConfig::default());
     let folded: Vec<_> = sections
         .iter()
-        .filter(|s| hairpin_turn(&s.polyline).is_some())
+        .filter(|s| hairpin_turn(TrackView::from(&s.polyline)).is_some())
         .map(|s| s.distance_meters)
         .collect();
     assert!(folded.is_empty(), "folded sections {folded:?}");
@@ -605,17 +631,17 @@ fn straight_rides_keep_ground_shared_with_folded_walks() {
 #[test]
 fn a_line_turns_back_only_over_ground_it_has_travelled() {
     let hairpin = sampled(&[(0.0, 0.0), (200.0, 0.0), (200.0, 20.0), (-20.0, 20.0)]);
-    let apex = hairpin_turn(&hairpin).expect("the hairpin turns back");
+    let apex = hairpin_turn(TrackView::from(&hairpin)).expect("the hairpin turns back");
     let x = (hairpin[apex].longitude - 6.6) * 111_320.0 * 46.5_f64.to_radians().cos();
     assert!((150.0..=250.0).contains(&x), "the turn is at {x:.0} m east");
 
-    let (s, e) = single_leg(&hairpin);
+    let (s, e) = single_leg(TrackView::from(&hairpin));
     let kept = crate::matching::calculate_route_distance(&hairpin[s..e]);
     assert!((200.0..=240.0).contains(&kept), "kept {kept:.0} m");
 
     let mut turned = hairpin.clone();
     turned.reverse();
-    let (ts, te) = single_leg(&turned);
+    let (ts, te) = single_leg(TrackView::from(&turned));
     let mut a: Vec<_> = hairpin[s..e]
         .iter()
         .map(|p| (p.latitude, p.longitude))
@@ -638,8 +664,16 @@ fn a_line_turns_back_only_over_ground_it_has_travelled() {
     ]);
     let straight = sampled(&[(0.0, 0.0), (400.0, 0.0)]);
     for (name, line) in [("corner", &corner), ("lap", &lap), ("line", &straight)] {
-        assert_eq!(hairpin_turn(line), None, "{name} does not turn back");
-        assert_eq!(single_leg(line), (0, line.len()), "{name} is kept whole");
+        assert_eq!(
+            hairpin_turn(TrackView::from(line)),
+            None,
+            "{name} does not turn back"
+        );
+        assert_eq!(
+            single_leg(TrackView::from(line)),
+            (0, line.len()),
+            "{name} is kept whole"
+        );
     }
 }
 
@@ -683,10 +717,14 @@ fn switchback_corners() -> Vec<(f64, f64)> {
 #[test]
 fn a_switchback_climb_is_kept_whole() {
     let climb = sampled_climbing(&switchback_corners(), 0.14);
-    assert_eq!(single_leg(&climb), (0, climb.len()));
+    assert_eq!(single_leg(TrackView::from(&climb)), (0, climb.len()));
     let mut down = climb.clone();
     down.reverse();
-    assert_eq!(single_leg(&down), (0, down.len()), "the climb walked down");
+    assert_eq!(
+        single_leg(TrackView::from(&down)),
+        (0, down.len()),
+        "the climb walked down"
+    );
 }
 
 /// Scenario: the same climb, then a descent that runs back east along
@@ -709,7 +747,7 @@ fn a_descent_over_the_last_leg_of_a_climb_drops_neither() {
         }
         line
     };
-    assert_eq!(single_leg(&down), (0, down.len()));
+    assert_eq!(single_leg(TrackView::from(&down)), (0, down.len()));
 }
 
 /// Scenario: the same eight legs with every point at one elevation, and
@@ -723,7 +761,11 @@ fn a_climb_with_one_level_or_none_is_cut_to_one_leg() {
         ("one level", sampled_climbing(&corners, 0.0)),
         ("no elevation", sampled(&corners)),
     ] {
-        assert_ne!(single_leg(&line), (0, line.len()), "{name}");
+        assert_ne!(
+            single_leg(TrackView::from(&line)),
+            (0, line.len()),
+            "{name}"
+        );
     }
 }
 
@@ -740,7 +782,7 @@ fn an_out_and_back_over_one_hill_still_turns_back() {
     line.extend(back.iter().enumerate().map(|(i, p)| {
         GpsPoint::with_elevation(p.latitude, p.longitude, top * (1.0 - i as f64 / (n - 1.0)))
     }));
-    assert_ne!(single_leg(&line), (0, line.len()));
+    assert_ne!(single_leg(TrackView::from(&line)), (0, line.len()));
 }
 
 /// Scenario: walks that approach a turn along 60 to 600 m of path, turn
@@ -767,11 +809,14 @@ fn a_line_cut_to_one_leg_is_a_pass_of_the_walk_it_was_cut_from() {
                         walk.push(at_m(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f));
                     }
                 }
-                let PassLeg::Leg(ls, le) = one_leg_of_pass(&walk, (0, walk.len()), &config) else {
+                let PassLeg::Leg(ls, le) =
+                    one_leg_of_pass(TrackView::from(&walk), (0, walk.len()), &config)
+                else {
                     panic!("{approach} m approach, {aside} m aside: no leg");
                 };
                 let leg = (ls, le);
-                let passes = LineMatcher::new(&walk[leg.0..leg.1], &config).passes(&walk);
+                let passes = LineMatcher::new(TrackView::from(&walk[leg.0..leg.1]), &config)
+                    .passes(TrackView::from(&walk));
                 assert!(
                     passes.iter().any(|&(s, e)| s < leg.1 && e > leg.0),
                     "{approach} m approach, {aside} m aside, {step} m step: the leg {leg:?} of {} points is no pass of its own walk, passes {passes:?}",
@@ -976,8 +1021,8 @@ fn ref_lat_is_quantised_and_add_stable() {
     let b: Vec<GpsPoint> = (0..200)
         .map(|i| GpsPoint::new(46.04 + 1.0e-5 * i as f64, 7.01))
         .collect();
-    let one: Vec<(&str, &[GpsPoint])> = vec![("a", a.as_slice())];
-    let two: Vec<(&str, &[GpsPoint])> = vec![("a", a.as_slice()), ("b", b.as_slice())];
+    let one: Vec<(&str, TrackView)> = vec![("a", a.as_slice().into())];
+    let two: Vec<(&str, TrackView)> = vec![("a", a.as_slice().into()), ("b", b.as_slice().into())];
     let g1 = build_coverage_grid(
         &one,
         &[],
@@ -1028,8 +1073,8 @@ fn a_turned_line_holds_the_same_cells() {
     let mut turned = line.clone();
     turned.reverse();
 
-    let drawn = LineMatcher::new(&line, &config);
-    let turned = LineMatcher::new(&turned, &config);
+    let drawn = LineMatcher::new(TrackView::from(&line), &config);
+    let turned = LineMatcher::new(TrackView::from(&turned), &config);
 
     assert_eq!(drawn.dilated, turned.dilated);
 }
@@ -1065,7 +1110,12 @@ fn leaf_memos_do_not_change_the_catalogue() {
     let b = row(6.0, 60);
     let c = row(-6.0, 60);
     let d = row(3.0, 60);
-    let tracks: Vec<(&str, &[GpsPoint])> = vec![("a", &a), ("b", &b), ("c", &c), ("d", &d)];
+    let tracks: Vec<(&str, TrackView)> = vec![
+        ("a", TrackView::from(&a)),
+        ("b", TrackView::from(&b)),
+        ("c", TrackView::from(&c)),
+        ("d", TrackView::from(&d)),
+    ];
     let config = SectionConfig::default();
     let cell = cluster_cell_size(&config);
     let mut leaves = LeafMemos::default();
@@ -1108,7 +1158,10 @@ fn lift_memo_matches_fresh_computation() {
     let flat: Vec<GpsPoint> = (0..80)
         .map(|i| GpsPoint::with_elevation(46.0 + 9.0e-5 * i as f64, 7.02, 500.0))
         .collect();
-    let tracks: Vec<(&str, &[GpsPoint])> = vec![("up", up.as_slice()), ("flat", &flat)];
+    let tracks: Vec<(&str, TrackView)> = vec![
+        ("up", up.as_slice().into()),
+        ("flat", TrackView::from(&flat)),
+    ];
     let fresh = build_coverage_grid(
         &tracks,
         &[],
@@ -1133,8 +1186,8 @@ fn a_time_stream_arriving_after_the_first_fold_is_not_answered_untimed() {
     // cache, which outlives the process.
     let pts = climb(9.0e-5, 2.6, false, 80);
     let secs = times_at(&pts, 0.7);
-    let tracks: Vec<(&str, &[GpsPoint])> = vec![("climb", pts.as_slice())];
-    let timed: Vec<&[f64]> = vec![secs.as_slice()];
+    let tracks: Vec<(&str, TrackView)> = vec![("climb", pts.as_slice().into())];
+    let timed: Vec<&[u32]> = vec![secs.as_slice()];
 
     let fresh_untimed = build_coverage_grid(
         &tracks,
@@ -1172,8 +1225,8 @@ fn a_stream_that_goes_away_is_not_answered_from_the_timed_memo() {
     // fold that no longer has the stream must not keep the timed verdict.
     let pts = climb(9.0e-5, 2.6, false, 80);
     let secs = times_at(&pts, 0.7);
-    let tracks: Vec<(&str, &[GpsPoint])> = vec![("climb", pts.as_slice())];
-    let timed: Vec<&[f64]> = vec![secs.as_slice()];
+    let tracks: Vec<(&str, TrackView)> = vec![("climb", pts.as_slice().into())];
+    let timed: Vec<&[u32]> = vec![secs.as_slice()];
 
     let fresh_untimed = build_coverage_grid(
         &tracks,
@@ -1195,8 +1248,8 @@ fn a_stream_that_does_not_cover_every_point_keys_as_no_stream() {
     // rather than mint a second.
     let pts = climb(9.0e-5, 2.6, false, 80);
     let secs = times_at(&pts, 0.7);
-    let short: Vec<&[f64]> = vec![&secs[..40]];
-    let tracks: Vec<(&str, &[GpsPoint])> = vec![("climb", pts.as_slice())];
+    let short: Vec<&[u32]> = vec![&secs[..40]];
+    let tracks: Vec<(&str, TrackView)> = vec![("climb", pts.as_slice().into())];
 
     let mut memo = LeafMemos::default();
     let untimed = build_coverage_grid(&tracks, &[], 100.0, &Tunables::DEFAULT, &mut memo);
@@ -1215,8 +1268,8 @@ fn repeating_a_fold_with_the_same_stream_still_hits_the_memo() {
     // under the same stream is one entry, however many folds ask for it.
     let pts = climb(9.0e-5, 2.6, false, 80);
     let secs = times_at(&pts, 0.7);
-    let tracks: Vec<(&str, &[GpsPoint])> = vec![("climb", pts.as_slice())];
-    let timed: Vec<&[f64]> = vec![secs.as_slice()];
+    let tracks: Vec<(&str, TrackView)> = vec![("climb", pts.as_slice().into())];
+    let timed: Vec<&[u32]> = vec![secs.as_slice()];
 
     let mut memo = LeafMemos::default();
     build_coverage_grid(&tracks, &timed, 100.0, &Tunables::DEFAULT, &mut memo);
@@ -1233,8 +1286,11 @@ fn late_descender_rescue_survives_the_candidate_memo() {
     let up = climb(9.0e-5, 5.0, false, 80);
     let mut down = up.clone();
     down.reverse();
-    let one: Vec<(&str, &[GpsPoint])> = vec![("up", up.as_slice())];
-    let both: Vec<(&str, &[GpsPoint])> = vec![("up", up.as_slice()), ("down", &down)];
+    let one: Vec<(&str, TrackView)> = vec![("up", up.as_slice().into())];
+    let both: Vec<(&str, TrackView)> = vec![
+        ("up", up.as_slice().into()),
+        ("down", TrackView::from(&down)),
+    ];
     let mut memo = LeafMemos::default();
     let alone = build_coverage_grid(&one, &[], 100.0, &Tunables::DEFAULT, &mut memo);
     assert_ne!(
@@ -1264,7 +1320,10 @@ fn the_rescue_reads_its_track_boxes_from_the_memo() {
     let up = climb(9.0e-5, 5.0, false, 80);
     let mut down = up.clone();
     down.reverse();
-    let both: Vec<(&str, &[GpsPoint])> = vec![("up", up.as_slice()), ("down", &down)];
+    let both: Vec<(&str, TrackView)> = vec![
+        ("up", up.as_slice().into()),
+        ("down", TrackView::from(&down)),
+    ];
 
     let mut leaves = LeafMemos::default();
     let rescued = build_coverage_grid(&both, &[], 100.0, &Tunables::DEFAULT, &mut leaves);
@@ -1302,10 +1361,10 @@ fn the_box_memo_does_not_change_what_the_veto_decides() {
     let flat: Vec<GpsPoint> = (0..80)
         .map(|i| GpsPoint::with_elevation(46.0 + 9.0e-5 * i as f64, 7.02, 500.0))
         .collect();
-    let tracks: Vec<(&str, &[GpsPoint])> = vec![
-        ("up", up.as_slice()),
-        ("down", down.as_slice()),
-        ("flat", flat.as_slice()),
+    let tracks: Vec<(&str, TrackView)> = vec![
+        ("up", up.as_slice().into()),
+        ("down", down.as_slice().into()),
+        ("flat", flat.as_slice().into()),
     ];
 
     let fresh = build_coverage_grid(
@@ -1350,14 +1409,14 @@ fn climbs_up_one_line(prefix: &str, n: usize, from: usize) -> Vec<(String, Vec<G
         .collect()
 }
 
-fn as_pool(tracks: &[(String, Vec<GpsPoint>)]) -> Vec<(&str, &[GpsPoint])> {
+fn as_pool(tracks: &[(String, Vec<GpsPoint>)]) -> Vec<(&str, TrackView<'_>)> {
     tracks
         .iter()
-        .map(|(id, pts)| (id.as_str(), pts.as_slice()))
+        .map(|(id, pts)| (id.as_str(), pts.into()))
         .collect()
 }
 
-fn cold_keep(tracks: &[(&str, &[GpsPoint])]) -> Vec<Vec<(usize, usize)>> {
+fn cold_keep(tracks: &[(&str, TrackView)]) -> Vec<Vec<(usize, usize)>> {
     build_coverage_grid(
         tracks,
         &[],
@@ -1501,7 +1560,8 @@ fn a_pool_with_no_candidate_anywhere_builds_no_boxes() {
     let b: Vec<GpsPoint> = (0..80)
         .map(|i| GpsPoint::new(46.0 + 9.0e-5 * i as f64, 7.001))
         .collect();
-    let tracks: Vec<(&str, &[GpsPoint])> = vec![("a", a.as_slice()), ("b", b.as_slice())];
+    let tracks: Vec<(&str, TrackView)> =
+        vec![("a", a.as_slice().into()), ("b", b.as_slice().into())];
     let mut leaves = LeafMemos::default();
     build_coverage_grid(&tracks, &[], 100.0, &Tunables::DEFAULT, &mut leaves);
     assert!(
@@ -1606,6 +1666,7 @@ fn run_out_below_the_top_station_is_not_eaten() {
         let d = crate::geo_utils::haversine_distance(&w[0], &w[1]);
         secs.push(secs.last().unwrap() + d / speed);
     }
+    let secs: Vec<u32> = secs.into_iter().map(|s| s.round() as u32).collect();
     let spans = lift_spans(&pts, Some(&secs));
     assert_eq!(spans.len(), 1);
     let (_, e) = spans[0];
@@ -1642,7 +1703,10 @@ fn straight_retrace_downhill_rescues_stairs() {
     let up = climb(9.0e-5, 2.6, false, 80);
     let mut down = up.clone();
     down.reverse();
-    let tracks: Vec<(&str, &[GpsPoint])> = vec![("up", up.as_slice()), ("down", down.as_slice())];
+    let tracks: Vec<(&str, TrackView)> = vec![
+        ("up", up.as_slice().into()),
+        ("down", down.as_slice().into()),
+    ];
     let confirmed = confirmed_lift_spans_tuned(&tracks, &[], &Tunables::DEFAULT);
     assert!(confirmed.iter().all(|c| c.is_empty()));
 }
@@ -1658,20 +1722,23 @@ fn weaving_descent_does_not_rescue_lift() {
             GpsPoint::with_elevation(46.0 + 9.0e-5 * t as f64, lng, 2.6 * t as f64)
         })
         .collect();
-    let tracks: Vec<(&str, &[GpsPoint])> = vec![("up", up.as_slice()), ("down", down.as_slice())];
+    let tracks: Vec<(&str, TrackView)> = vec![
+        ("up", up.as_slice().into()),
+        ("down", down.as_slice().into()),
+    ];
     let confirmed = confirmed_lift_spans_tuned(&tracks, &[], &Tunables::DEFAULT);
     assert_eq!(confirmed[0].len(), 1);
 }
 
 /// Timestamps for `climb` geometry at a constant ground speed;
 /// steps are ~10 m apart.
-fn times_at(pts: &[GpsPoint], speed_ms: f64) -> Vec<f64> {
+fn times_at(pts: &[GpsPoint], speed_ms: f64) -> Vec<u32> {
     let mut t = vec![0.0f64];
     for w in pts.windows(2) {
         let d = crate::geo_utils::haversine_distance(&w[0], &w[1]);
         t.push(t.last().unwrap() + d / speed_ms);
     }
-    t
+    t.into_iter().map(|s| s.round() as u32).collect()
 }
 
 #[test]
@@ -1698,8 +1765,10 @@ fn far_blobs_cluster_apart_and_a_bridge_joins_them() {
     let far: Vec<GpsPoint> = (0..10)
         .map(|i| GpsPoint::new(37.0 + 1.0e-4 * i as f64, 7.0))
         .collect();
-    let tracks: Vec<(&str, &[GpsPoint])> =
-        vec![("north", near.as_slice()), ("south", far.as_slice())];
+    let tracks: Vec<(&str, TrackView)> = vec![
+        ("north", near.as_slice().into()),
+        ("south", far.as_slice().into()),
+    ];
     let clusters = geo_clusters(&tracks, Tunables::DEFAULT.cluster_gap_m);
     assert_eq!(clusters.len(), 2);
     assert_eq!(clusters[0], vec![1], "south-west cluster orders first");
@@ -1708,10 +1777,10 @@ fn far_blobs_cluster_apart_and_a_bridge_joins_them() {
     let bridge: Vec<GpsPoint> = (0..=90)
         .map(|i| GpsPoint::new(37.0 + 0.1 * i as f64, 7.0))
         .collect();
-    let tracks: Vec<(&str, &[GpsPoint])> = vec![
-        ("north", near.as_slice()),
-        ("south", far.as_slice()),
-        ("bridge", bridge.as_slice()),
+    let tracks: Vec<(&str, TrackView)> = vec![
+        ("north", near.as_slice().into()),
+        ("south", far.as_slice().into()),
+        ("bridge", bridge.as_slice().into()),
     ];
     assert_eq!(
         geo_clusters(&tracks, Tunables::DEFAULT.cluster_gap_m).len(),
@@ -1727,7 +1796,7 @@ fn halted_cabin_is_still_lift() {
     let pts = climb(9.0e-5, 2.6, false, 80);
     let mut secs = times_at(&pts, 4.0);
     for s in secs.iter_mut().skip(40) {
-        *s += 240.0;
+        *s += 240;
     }
     assert_eq!(lift_spans(&pts, Some(&secs)).len(), 1);
 }
@@ -1756,7 +1825,7 @@ fn probe_beside_accepted_line_is_represented() {
     let shared: Vec<TrackSet> = vec![[1u32, 2, 3].into_iter().collect()];
     let cand: TrackSet = [1u32, 2, 3].into_iter().collect();
     let mask = probe_mask(
-        &row(30.0, 100),
+        TrackView::from(&row(30.0, 100)),
         &accepted,
         &shared,
         &cand,
@@ -1767,7 +1836,7 @@ fn probe_beside_accepted_line_is_represented() {
     );
     assert!(mask.iter().all(|&m| m), "30 m offset is braid width");
     let mask = probe_mask(
-        &row(300.0, 100),
+        TrackView::from(&row(300.0, 100)),
         &accepted,
         &shared,
         &cand,
@@ -1997,7 +2066,7 @@ fn a_foreign_populations_line_represents_nothing() {
     let foreign: Vec<TrackSet> = vec![[7u32, 8, 9].into_iter().collect()];
     let cand: TrackSet = [1u32, 2, 3, 4].into_iter().collect();
     let mask = probe_mask(
-        &row(60.0, 100),
+        TrackView::from(&row(60.0, 100)),
         &accepted,
         &foreign,
         &cand,
@@ -2012,7 +2081,7 @@ fn a_foreign_populations_line_represents_nothing() {
     );
     let sharing: Vec<TrackSet> = vec![[1u32, 2, 7].into_iter().collect()];
     let mask = probe_mask(
-        &row(60.0, 100),
+        TrackView::from(&row(60.0, 100)),
         &accepted,
         &sharing,
         &cand,
@@ -2106,11 +2175,11 @@ fn support_counts_contributor_passes_not_strangers_or_clips() {
             )
         })
         .collect();
-    let tracks: Vec<(&str, &[GpsPoint])> = vec![
-        ("a", corridor.as_slice()),
-        ("b", braid.as_slice()),
-        ("c", with_tail.as_slice()),
-        ("x", cross.as_slice()),
+    let tracks: Vec<(&str, TrackView)> = vec![
+        ("a", corridor.as_slice().into()),
+        ("b", braid.as_slice().into()),
+        ("c", with_tail.as_slice().into()),
+        ("x", cross.as_slice().into()),
     ];
     let coverage = build_coverage_grid(
         &tracks,
@@ -2167,14 +2236,14 @@ fn a_minority_branch_behind_a_cliff_clips_but_a_taper_does_not() {
     let mut tracks: Vec<Vec<GpsPoint>> = (0..20).map(|_| east(600.0)).collect();
     tracks[0] = branch.clone();
     tracks[1] = branch.clone();
-    let views: Vec<(&str, &[GpsPoint])> = tracks.iter().map(|t| ("", t.as_slice())).collect();
+    let views: Vec<(&str, TrackView)> = tracks.iter().map(|t| ("", t.as_slice().into())).collect();
     let portions: Vec<Portion> = tracks
         .iter()
         .enumerate()
         .map(|(i, t)| (i, 0, t.len(), 0.0))
         .collect();
     let index = portion_point_index(&portions, &views, 46.0, 25.0);
-    let (s, e) = minority_end_clip(&branch, &index, 46.0, 25.0, 25.0);
+    let (s, e) = minority_end_clip(TrackView::from(&branch), &index, 46.0, 25.0, 25.0);
     let kept = crate::matching::calculate_route_distance(&branch[s..e]);
     assert_eq!(s, 0, "the busy body start is kept");
     assert!(
@@ -2185,7 +2254,7 @@ fn a_minority_branch_behind_a_cliff_clips_but_a_taper_does_not() {
     // Gradual taper: twenty bodies, each 20 m shorter than the last,
     // so support falls one track per step. No cliff, kept whole.
     let taper: Vec<Vec<GpsPoint>> = (0..20).map(|i| east(600.0 - i as f64 * 20.0)).collect();
-    let tviews: Vec<(&str, &[GpsPoint])> = taper.iter().map(|t| ("", t.as_slice())).collect();
+    let tviews: Vec<(&str, TrackView)> = taper.iter().map(|t| ("", t.as_slice().into())).collect();
     let tportions: Vec<Portion> = taper
         .iter()
         .enumerate()
@@ -2194,7 +2263,7 @@ fn a_minority_branch_behind_a_cliff_clips_but_a_taper_does_not() {
     let tindex = portion_point_index(&tportions, &tviews, 46.0, 25.0);
     let n = taper[0].len();
     assert_eq!(
-        minority_end_clip(&taper[0], &tindex, 46.0, 25.0, 25.0),
+        minority_end_clip(TrackView::from(&taper[0]), &tindex, 46.0, 25.0, 25.0),
         (0, n),
         "a gradual taper is not a branch"
     );
@@ -2207,11 +2276,14 @@ fn out_and_back_scores_high_but_a_through_line_does_not() {
     let mut there_back = out.clone();
     there_back.extend(out.into_iter().rev().skip(1));
     assert!(
-        out_and_back_penalty(&there_back, 20.0, 100.0) > 0.6,
+        out_and_back_penalty(TrackView::from(&there_back), 20.0, 100.0) > 0.6,
         "a forward-and-reverse runs back over its own ground"
     );
     // A single straight pass ends far from its start: never scored.
-    assert_eq!(out_and_back_penalty(&row(0.0, 50), 20.0, 100.0), 0.0);
+    assert_eq!(
+        out_and_back_penalty(TrackView::from(&row(0.0, 50)), 20.0, 100.0),
+        0.0
+    );
 }
 
 #[test]
@@ -2252,7 +2324,7 @@ fn tight_corner_on_a_closed_loop_is_not_an_out_and_back() {
         })
         .collect();
     assert_eq!(
-        out_and_back_penalty(&pts, 20.0, 100.0),
+        out_and_back_penalty(TrackView::from(&pts), 20.0, 100.0),
         0.0,
         "a tight corner is the loop's own shape, not a retrace"
     );
@@ -2281,7 +2353,7 @@ fn switchback_climb_is_not_an_out_and_back() {
         }
     }
     assert_eq!(
-        out_and_back_penalty(&pts, 20.0, 100.0),
+        out_and_back_penalty(TrackView::from(&pts), 20.0, 100.0),
         0.0,
         "a switchback climbs away; its hairpins are not a retrace"
     );
@@ -2298,7 +2370,7 @@ fn line_stations_keep_the_same_points_whichever_way_a_line_is_stored() {
         .collect();
     let turned: Vec<GpsPoint> = line.iter().rev().copied().collect();
     let kept = |l: &[GpsPoint]| -> Vec<GpsPoint> {
-        let (_, stations) = line_stations(l);
+        let (_, stations) = line_stations(TrackView::from(l));
         let mut points: Vec<GpsPoint> = stations.iter().map(|&k| l[k]).collect();
         points.sort_by(|a, b| a.latitude.total_cmp(&b.latitude));
         points

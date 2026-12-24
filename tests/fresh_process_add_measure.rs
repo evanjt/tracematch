@@ -74,11 +74,11 @@ fn fresh_add(
         .filter(|(id, _)| wanted.contains(id))
         .cloned()
         .collect();
-    let seconds: Vec<Vec<f64>> = tracks
+    let seconds: Vec<Vec<u32>> = tracks
         .iter()
         .map(|(id, _)| c.seconds.get(id).cloned().unwrap_or_default())
         .collect();
-    let view: Vec<&[f64]> = seconds.iter().map(Vec::as_slice).collect();
+    let view: Vec<&[u32]> = seconds.iter().map(Vec::as_slice).collect();
     let points = tracks.iter().map(|(_, t)| t.len()).sum();
     let folded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         detect_fold(

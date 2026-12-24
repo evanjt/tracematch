@@ -26,6 +26,10 @@ const CASES: &[(&str, fn())] = &[
         "no_neighbour_takes_its_turn_while_a_peak_is_open",
         no_neighbour_takes_its_turn_while_a_peak_is_open,
     ),
+    (
+        "a_consensus_over_many_passes_holds_one_pass_index_at_a_time",
+        a_consensus_over_many_passes_holds_one_pass_index_at_a_time,
+    ),
 ];
 
 fn the_counting_allocator_sees_the_heap() {
@@ -74,6 +78,36 @@ fn no_neighbour_takes_its_turn_while_a_peak_is_open() {
          would read as the measured code's own savings"
     );
     drop(window);
+}
+
+/// A reference line of 3,600 points measured against 80 passes of 3,600
+/// points each, every pass its own allocation as the cluster path builds
+/// them. Measuring one pass at a time holds a single index (about 276 KB),
+/// where an index over every pass at once holds about 22 MB.
+fn a_consensus_over_many_passes_holds_one_pass_index_at_a_time() {
+    use tracematch::GpsPoint;
+    use tracematch::sections::compute_consensus_polyline;
+
+    let line = |offset: f64| -> Vec<GpsPoint> {
+        (0..3600)
+            .map(|i| GpsPoint {
+                latitude: 46.0 + i as f64 * 0.00001 + offset,
+                longitude: 6.0 + (i % 7) as f64 * 0.000001,
+                elevation: Some(400.0 + (i % 50) as f64),
+            })
+            .collect()
+    };
+    let reference = line(0.0);
+    let passes: Vec<Vec<GpsPoint>> = (0..80).map(|k| line(k as f64 * 0.0000001)).collect();
+
+    let window = anchor_peak();
+    let result = compute_consensus_polyline(&reference, &passes, 50.0);
+    let rise = window.rise_bytes();
+    assert_eq!(result.observation_count, 80);
+    assert!(
+        rise < 4 * 1024 * 1024,
+        "measuring 80 passes rose the heap by {rise} bytes, so the indexes were held together"
+    );
 }
 
 fn main() {

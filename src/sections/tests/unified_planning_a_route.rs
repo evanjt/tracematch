@@ -14,7 +14,13 @@ fn routed(ids: &[(&str, (f64, f64))]) -> SectionEvidenceCache {
     let mut cache = SectionEvidenceCache::new();
     let tun = Tunables::DEFAULT;
     for (id, (lat, lng)) in ids {
-        route_only(&mut cache, POOLED_SPORT, id, &track(*lat, *lng), &tun);
+        route_only(
+            &mut cache,
+            POOLED_SPORT,
+            id,
+            TrackView::from(&track(*lat, *lng)),
+            &tun,
+        );
     }
     cache
 }
@@ -91,7 +97,7 @@ fn the_plan_is_what_routing_then_does() {
         &mut cache,
         POOLED_SPORT,
         "a4",
-        &track(HOME.0, HOME.1),
+        TrackView::from(&track(HOME.0, HOME.1)),
         &Tunables::DEFAULT,
     );
 

@@ -381,6 +381,12 @@ run_band() {
     failed=$((failed + 1))
     return 1
   fi
+  # A band that ran no test exits 0 and judges nothing, so it is a failure.
+  if ! grep -qE '^running [1-9][0-9]* tests?$' "$dir/$target.log"; then
+    echo "  band FAILED: no test ran, so nothing was judged, see $dir/$target.log"
+    failed=$((failed + 1))
+    return 1
+  fi
   echo "  band passed"
 }
 

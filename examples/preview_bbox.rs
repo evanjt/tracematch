@@ -22,7 +22,7 @@ struct Activity {
     sport: String,
     date: String,
     points: Vec<GpsPoint>,
-    seconds: Vec<f64>,
+    seconds: Vec<u32>,
 }
 
 fn point_seconds(trimmed: &str) -> Option<f64> {
@@ -34,7 +34,7 @@ fn point_seconds(trimmed: &str) -> Option<f64> {
     Some((day - 1.0) * 86_400.0 + h * 3600.0 + m * 60.0 + s)
 }
 
-fn load_gpx_full(path: &Path) -> (Vec<GpsPoint>, Vec<f64>, String) {
+fn load_gpx_full(path: &Path) -> (Vec<GpsPoint>, Vec<u32>, String) {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(_) => return (Vec::new(), Vec::new(), String::new()),
@@ -96,7 +96,11 @@ fn load_gpx_full(path: &Path) -> (Vec<GpsPoint>, Vec<f64>, String) {
         times.push(None);
     }
     let seconds = if !times.is_empty() && times.iter().all(Option::is_some) {
-        times.into_iter().flatten().collect()
+        times
+            .into_iter()
+            .flatten()
+            .map(|s| s.round() as u32)
+            .collect()
     } else {
         Vec::new()
     };
@@ -250,7 +254,7 @@ fn main() {
         .iter()
         .map(|a| (a.id.clone(), a.points.clone()))
         .collect();
-    let seconds: Vec<&[f64]> = activities.iter().map(|a| a.seconds.as_slice()).collect();
+    let seconds: Vec<&[u32]> = activities.iter().map(|a| a.seconds.as_slice()).collect();
     let sport_types: HashMap<String, String> = activities
         .iter()
         .map(|a| (a.id.clone(), a.sport.clone()))
@@ -447,7 +451,7 @@ fn main() {
         }
         keep.sort_unstable();
         let kt: Vec<(String, Vec<GpsPoint>)> = keep.iter().map(|&i| tracks[i].clone()).collect();
-        let ks: Vec<&[f64]> = keep.iter().map(|&i| seconds[i]).collect();
+        let ks: Vec<&[u32]> = keep.iter().map(|&i| seconds[i]).collect();
         let t = Instant::now();
         let cs = tracematch::detect_batch(
             &tracematch::DetectInput::new(&kt, &sport_types)
@@ -517,7 +521,7 @@ fn main() {
         }
         let sub_tracks: Vec<(String, Vec<GpsPoint>)> =
             idx.iter().map(|&i| tracks[i].clone()).collect();
-        let sub_seconds: Vec<&[f64]> = idx.iter().map(|&i| seconds[i]).collect();
+        let sub_seconds: Vec<&[u32]> = idx.iter().map(|&i| seconds[i]).collect();
 
         let t = Instant::now();
         let sub = tracematch::detect_batch(
@@ -632,7 +636,7 @@ fn main() {
             }
             let clip_pts: usize = clip_tracks.iter().map(|(_, p)| p.len()).sum();
             let sub_pts: usize = sub_tracks.iter().map(|(_, p)| p.len()).sum();
-            let empty: Vec<&[f64]> = vec![&[]; clip_tracks.len()];
+            let empty: Vec<&[u32]> = vec![&[]; clip_tracks.len()];
             let t = Instant::now();
             let clipped = tracematch::detect_batch(
                 &tracematch::DetectInput::new(&clip_tracks, &clip_sports)

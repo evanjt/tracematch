@@ -100,7 +100,7 @@ pub struct PoolTrack {
     pub points: Vec<GpsPoint>,
     /// Per-point time offsets parallel to `points`, empty when the activity
     /// has no time stream.
-    pub seconds: Vec<f64>,
+    pub seconds: Vec<u32>,
     /// Start time, which groups activities into occasions; `None` makes the
     /// activity its own occasion.
     pub start_epoch: Option<i64>,
@@ -191,7 +191,7 @@ pub fn detect_over_pool(
         seconds.push(t.seconds);
         tracks.push((t.id, t.points));
     }
-    let seconds_view: Vec<&[f64]> = seconds.iter().map(Vec::as_slice).collect();
+    let seconds_view: Vec<&[u32]> = seconds.iter().map(Vec::as_slice).collect();
     let mut input = DetectInput::new(&tracks, &sports)
         .with_seconds(&seconds_view)
         .with_start_epochs(&starts);

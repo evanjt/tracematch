@@ -82,7 +82,7 @@ struct Corpus {
     /// fix and carries no elevation it can trust, so these reach the lift
     /// veto's velocity test and no candidate ever reaches them. They are
     /// loaded anyway so this suite folds the inputs the engine folds.
-    seconds: Vec<Vec<f64>>,
+    seconds: Vec<Vec<u32>>,
 }
 
 /// The single busiest logger in the set, which is the closest GeoLife gets to
@@ -155,7 +155,7 @@ fn detect(corpus: &Corpus) -> Vec<FrequentSection> {
     let groups = group_signatures_parallel(&signatures, &match_config);
 
     let _ = groups;
-    let seconds: Vec<&[f64]> = corpus.seconds.iter().map(Vec::as_slice).collect();
+    let seconds: Vec<&[u32]> = corpus.seconds.iter().map(Vec::as_slice).collect();
     detect_sections(
         &corpus.tracks,
         &seconds,

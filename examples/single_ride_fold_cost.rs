@@ -37,7 +37,7 @@ struct Pool {
     tracks: Vec<(String, Vec<GpsPoint>)>,
     sports: HashMap<String, String>,
     starts: HashMap<String, i64>,
-    seconds: HashMap<String, Vec<f64>>,
+    seconds: HashMap<String, Vec<u32>>,
 }
 
 impl Pool {
@@ -50,7 +50,7 @@ impl Pool {
         config: &SectionConfig,
     ) -> Vec<FrequentSection> {
         let pool = &self.tracks[..upto];
-        let seconds: Vec<&[f64]> = pool
+        let seconds: Vec<&[u32]> = pool
             .iter()
             .map(|(id, _)| self.seconds.get(id).map_or(&[][..], |s| s.as_slice()))
             .collect();
