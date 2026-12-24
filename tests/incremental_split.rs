@@ -247,6 +247,7 @@ fn group_through_loader(
     existing: &[RouteSignature],
     group: &RouteGroup,
     new: &[RouteSignature],
+    pool: Option<&rayon::ThreadPool>,
 ) -> (GroupingResult, usize) {
     let live = Arc::new(AtomicUsize::new(0));
     let peak = AtomicUsize::new(0);
@@ -274,6 +275,7 @@ fn group_through_loader(
         &outlines,
         load,
         &MatchConfig::default(),
+        pool,
     )
     .expect("every read succeeds");
     assert_eq!(live.load(Ordering::SeqCst), 0, "every read is dropped");
@@ -314,7 +316,7 @@ fn grouping_through_a_loader_gives_what_grouping_held_signatures_gives() {
         &existing,
         &MatchConfig::default(),
     );
-    let (loaded, _) = group_through_loader(&existing, &group, &new);
+    let (loaded, _) = group_through_loader(&existing, &group, &new, None);
 
     assert!(
         held.groups.len() > 1,
@@ -327,9 +329,9 @@ fn grouping_through_a_loader_gives_what_grouping_held_signatures_gives() {
 #[test]
 fn the_signatures_held_at_once_do_not_rise_with_the_members_of_one_route() {
     let (existing, group, new) = one_large_route(40);
-    let (_, small) = group_through_loader(&existing, &group, &new);
+    let (_, small) = group_through_loader(&existing, &group, &new, None);
     let (existing, group, new) = one_large_route(160);
-    let (_, large) = group_through_loader(&existing, &group, &new);
+    let (_, large) = group_through_loader(&existing, &group, &new, None);
 
     assert!(small > 0, "the route's members were read");
     assert!(
@@ -337,4 +339,37 @@ fn the_signatures_held_at_once_do_not_rise_with_the_members_of_one_route() {
         "a route is never read whole: {small} of 40 held"
     );
     assert_eq!(large, small, "four times the members, the same peak held");
+}
+
+/// The most resampled copies alive at once while the new rides are grouped
+/// into a route of `members`, on a pool of `workers` threads.
+#[cfg(feature = "counters")]
+fn prepared_peak_on(members: usize, workers: usize) -> usize {
+    let (existing, group, new) = one_large_route(members);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()
+        .expect("a pool builds");
+    tracematch::matching::reset_prepared_peak();
+    group_through_loader(&existing, &group, &new, Some(&pool));
+    tracematch::matching::prepared_peak()
+}
+
+#[cfg(feature = "counters")]
+#[test]
+fn the_resampled_copies_held_at_once_follow_the_workers_not_the_route() {
+    // One worker holds the two new rides' copies and one existing member's.
+    let one_small = prepared_peak_on(40, 1);
+    let one_large = prepared_peak_on(160, 1);
+    assert!(
+        one_small <= 3,
+        "one worker prepares one existing member at a time: {one_small}"
+    );
+    assert_eq!(one_large, one_small, "four times the members, the same peak");
+
+    let four = prepared_peak_on(160, 4);
+    assert!(
+        four <= 2 + 4,
+        "no more existing copies than workers: {four}"
+    );
 }

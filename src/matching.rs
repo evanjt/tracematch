@@ -262,7 +262,56 @@ pub struct PreparedRoute {
 pub fn prepare_route(sig: &RouteSignature, config: &MatchConfig) -> PreparedRoute {
     let resampled = resample_for_comparison(&sig.points, sig.total_distance, config);
     let tree = build_segment_index(&resampled);
+    #[cfg(feature = "counters")]
+    prepared_counter::born();
     PreparedRoute { resampled, tree }
+}
+
+#[cfg(feature = "counters")]
+impl Drop for PreparedRoute {
+    fn drop(&mut self) {
+        prepared_counter::died();
+    }
+}
+
+/// How many [`PreparedRoute`]s are alive, and the most that were at once since
+/// the peak was last reset, which a residency gate reads in place of an
+/// allocator.
+#[cfg(feature = "counters")]
+mod prepared_counter {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn born() {
+        let now = LIVE.fetch_add(1, Ordering::SeqCst) + 1;
+        PEAK.fetch_max(now, Ordering::SeqCst);
+    }
+
+    pub(super) fn died() {
+        LIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub fn peak() -> usize {
+        PEAK.load(Ordering::SeqCst)
+    }
+
+    pub fn reset_peak() {
+        PEAK.store(LIVE.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+}
+
+/// The most prepared routes alive at once since [`reset_prepared_peak`].
+#[cfg(feature = "counters")]
+pub fn prepared_peak() -> usize {
+    prepared_counter::peak()
+}
+
+/// Start a new reading of [`prepared_peak`] from what is alive now.
+#[cfg(feature = "counters")]
+pub fn reset_prepared_peak() {
+    prepared_counter::reset_peak()
 }
 
 /// Calls made to [`compare_prepared_routes`] since the process started, which

@@ -506,6 +506,10 @@ impl MemberOutline {
 ///
 /// `load` returns the signatures of those ids that have one, in any order,
 /// and `None` when a read fails, which gives `None` here.
+///
+/// The pairs run on `pool` when one is given and on rayon's current pool
+/// otherwise. A process with a memory limit gives a pool of one thread, so
+/// the resampled copies alive at once are one existing member's.
 #[cfg(feature = "parallel")]
 pub fn group_incremental_with_loader<S, L>(
     new_signatures: &[RouteSignature],
@@ -513,6 +517,7 @@ pub fn group_incremental_with_loader<S, L>(
     existing: &[MemberOutline],
     load: L,
     config: &MatchConfig,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Option<GroupingResult>
 where
     S: Borrow<RouteSignature> + Sync,
@@ -538,6 +543,7 @@ where
             .collect(),
         load: &load,
         config,
+        pool,
         failed: Cell::new(false),
     };
     let result = group_incremental_through(
@@ -666,6 +672,7 @@ fn new_pair_matches<R: MemberReads>(
     use rayon::prelude::*;
 
     let config = reads.config();
+    let pool = reads.pool();
     let existing_n = existing_ids.len();
     let pairs: Vec<(usize, usize)> = endpoint_grid_filtered_pairs(endpoints, cell_size)
         .into_iter()
@@ -693,19 +700,21 @@ fn new_pair_matches<R: MemberReads>(
     // has it first, and a pair whose first is new is two new signatures.
     let (among_new, by_existing): (Vec<usize>, Vec<usize>) =
         (0..pairs.len()).partition(|&at| pairs[at].0 >= existing_n);
-    let found: Vec<bool> = among_new
-        .par_iter()
-        .map(|&at| {
-            let (i, j) = (pairs[at].0 - existing_n, pairs[at].1 - existing_n);
-            matches_pair(
-                &new_signatures[i],
-                || prepared_new(i),
-                &new_signatures[j],
-                || prepared_new(j),
-                config,
-            )
-        })
-        .collect();
+    let found: Vec<bool> = run_on(pool, || {
+        among_new
+            .par_iter()
+            .map(|&at| {
+                let (i, j) = (pairs[at].0 - existing_n, pairs[at].1 - existing_n);
+                matches_pair(
+                    &new_signatures[i],
+                    || prepared_new(i),
+                    &new_signatures[j],
+                    || prepared_new(j),
+                    config,
+                )
+            })
+            .collect()
+    });
     for (at, found) in among_new.into_iter().zip(found) {
         matched[at] = found;
     }
@@ -723,28 +732,36 @@ fn new_pair_matches<R: MemberReads>(
             .enumerate()
             .map(|(at, s)| (s.borrow().activity_id.as_str(), at))
             .collect();
-        let held_prepared: Vec<OnceLock<PreparedRoute>> =
-            held.iter().map(|_| OnceLock::new()).collect();
-        let in_chunk: Vec<usize> = chunk.iter().flat_map(|i| pairs_of[i].clone()).collect();
-        let found: Vec<bool> = in_chunk
-            .par_iter()
-            .map(|&at| {
-                let (i, j) = pairs[at];
-                let Some(&h) = held_at.get(existing_ids[i]) else {
-                    return false;
-                };
-                let existing: &RouteSignature = held[h].borrow();
-                let j = j - existing_n;
-                matches_pair(
-                    existing,
-                    || held_prepared[h].get_or_init(|| prepare_route(existing, config)),
-                    &new_signatures[j],
-                    || prepared_new(j),
-                    config,
-                )
-            })
-            .collect();
-        for (at, found) in in_chunk.into_iter().zip(found) {
+        // One member's resampled copy lives for that member's pairs alone, so
+        // the copies alive at once are the workers', not the chunk's.
+        let found: Vec<(usize, bool)> = run_on(pool, || {
+            chunk
+                .par_iter()
+                .flat_map_iter(|i| {
+                    let held_prepared: OnceLock<PreparedRoute> = OnceLock::new();
+                    let held_sig: Option<&RouteSignature> =
+                        held_at.get(existing_ids[*i]).map(|&h| held[h].borrow());
+                    pairs_of[i]
+                        .iter()
+                        .map(|&at| {
+                            let Some(existing) = held_sig else {
+                                return (at, false);
+                            };
+                            let j = pairs[at].1 - existing_n;
+                            let found = matches_pair(
+                                existing,
+                                || held_prepared.get_or_init(|| prepare_route(existing, config)),
+                                &new_signatures[j],
+                                || prepared_new(j),
+                                config,
+                            );
+                            (at, found)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        });
+        for (at, found) in found {
             matched[at] = found;
         }
     }
@@ -764,6 +781,15 @@ fn new_pair_matches<R: MemberReads>(
         .collect()
 }
 
+/// Run `work` on `pool` when one is given, on the current pool otherwise.
+#[cfg(feature = "parallel")]
+fn run_on<R: Send>(pool: Option<&rayon::ThreadPool>, work: impl FnOnce() -> R + Send) -> R {
+    match pool {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
+
 /// How a grouping reads its members' signatures: for the pairs, for the
 /// bounds of a group, for each member's match to a representative, and for
 /// the sample a representative is chosen from.
@@ -775,6 +801,12 @@ trait MemberReads {
 
     /// Members read and dropped together.
     fn chunk(&self) -> usize;
+
+    /// The pool the pairs run on, `None` for rayon's current one.
+    #[cfg(feature = "parallel")]
+    fn pool(&self) -> Option<&rayon::ThreadPool> {
+        None
+    }
 
     /// The signatures of those `ids` that have one, in any order.
     fn read(&self, ids: &[&str]) -> Vec<Self::Sig>;
@@ -926,6 +958,8 @@ struct LoadedMembers<'a, L> {
     outlines: HashMap<&'a str, &'a MemberOutline>,
     load: &'a L,
     config: &'a MatchConfig,
+    /// Where the pairs run, `None` for rayon's current pool.
+    pool: Option<&'a rayon::ThreadPool>,
     /// Set when a read failed, which voids the result.
     failed: Cell<bool>,
 }
@@ -966,6 +1000,10 @@ where
 
     fn chunk(&self) -> usize {
         MEMBERS_READ_AT_ONCE
+    }
+
+    fn pool(&self) -> Option<&rayon::ThreadPool> {
+        self.pool
     }
 
     fn read(&self, ids: &[&str]) -> Vec<LoadedSig<'a, S>> {
