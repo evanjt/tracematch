@@ -434,3 +434,108 @@ fn a_large_group_picks_its_representative_within_the_sample() {
     assert_eq!(group.activity_ids.len(), 60);
     assert_ne!(group.representative_id, "a000");
 }
+
+/// The loop pushed `east` metres sideways, with a wobble of at most `wobble` metres that
+/// differs per recording.
+fn wobbled_loop(
+    id: &str,
+    east: f64,
+    wobble: f64,
+    seed: u64,
+    config: &MatchConfig,
+) -> RouteSignature {
+    let unit = |k: u64| {
+        let mixed = (seed.wrapping_add(k)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((mixed >> 33) as f64 / (1u64 << 31) as f64) * 2.0 - 1.0
+    };
+    let corners: Vec<(f64, f64)> = plain_loop_corners()
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y))| {
+            let k = i as u64 * 2;
+            (x + east + unit(k) * wobble, y + unit(k + 1) * wobble)
+        })
+        .collect();
+    signature(id, &corners, config)
+}
+
+fn representative_of(recordings: &[RouteSignature], config: &MatchConfig) -> String {
+    let result = group_signatures_parallel_with_matches(recordings, config);
+    single_group(&result).representative_id.clone()
+}
+
+#[test]
+fn a_route_reference_stays_put_as_near_identical_recordings_arrive() {
+    let config = MatchConfig::default();
+    let recordings: Vec<RouteSignature> = (0..30u64)
+        .map(|i| {
+            wobbled_loop(
+                &format!("r{:02}", (i * 7) % 30),
+                0.0,
+                8.0,
+                i * 977 + 11,
+                &config,
+            )
+        })
+        .collect();
+    let mut seen: Vec<String> = Vec::new();
+    for n in 2..=recordings.len() {
+        seen.push(representative_of(&recordings[..n], &config));
+    }
+    let changes = seen.windows(2).filter(|w| w[0] != w[1]).count();
+    assert!(
+        changes <= 2,
+        "the reference changed {changes} times: {seen:?}"
+    );
+}
+
+#[test]
+fn a_route_reference_moves_to_the_new_line_once_it_dominates_and_stays() {
+    let config = MatchConfig::default();
+    for prefix in ["a", "z"] {
+        let mut recordings: Vec<RouteSignature> = Vec::new();
+        for i in 0..15u64 {
+            recordings.push(wobbled_loop(
+                &format!("{prefix}old{i:02}"),
+                0.0,
+                1.0,
+                i + 1,
+                &config,
+            ));
+        }
+        for i in 0..40u64 {
+            recordings.push(wobbled_loop(
+                &format!("{prefix}new{i:02}"),
+                25.0,
+                1.0,
+                i + 500,
+                &config,
+            ));
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for n in 16..=recordings.len() {
+            seen.push(representative_of(&recordings[..n], &config));
+        }
+        let last = seen.last().unwrap();
+        assert!(
+            last.contains("new"),
+            "{prefix}: the reference stayed on the old line: {last}"
+        );
+        let changes = seen.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(
+            changes <= 3,
+            "{prefix}: the reference changed {changes} times: {seen:?}"
+        );
+    }
+}
+
+#[test]
+fn the_representative_does_not_depend_on_arrival_order() {
+    let config = MatchConfig::default();
+    let mut recordings: Vec<RouteSignature> = (0..40u64)
+        .map(|i| wobbled_loop(&format!("r{i:02}"), 0.0, 2.5, i * 13 + 1, &config))
+        .collect();
+    let forward = representative_of(&recordings, &config);
+    recordings.reverse();
+    assert_eq!(forward, representative_of(&recordings, &config));
+}

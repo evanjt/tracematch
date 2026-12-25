@@ -93,6 +93,45 @@ fn default_split_shed_share() -> f64 {
     SPLIT_SHED_SHARE
 }
 
+/// How far a carried line may run beside the held one, over the ground they
+/// share, and still be adopted at once. Past it the move is a material re-cut
+/// and waits `k` arrivals like any other. A fifth of [`GROUND_TOL_M`]. On the
+/// private corpus one arrival at a time, adopted lines that went back within
+/// five arrivals fell from 80 per 100 arrivals to 35, 53 and 65 at 5, 10 and
+/// 15 m.
+pub const RECUT_SIDEWAYS_M: f64 = 10.0;
+
+/// The share of the shared ground the sideways bar is read at. A move that
+/// holds over a twentieth of the line counts, one lone stray point does not.
+pub const RECUT_SIDEWAYS_PERCENTILE: f64 = 0.95;
+
+fn default_recut_sideways_m() -> f64 {
+    RECUT_SIDEWAYS_M
+}
+
+/// How far an end of a carried line may lie from the held line's and still be
+/// adopted at once. Past it the move is a material re-cut and waits `k`
+/// arrivals. The bar the athlete is told an end move at.
+/// Not yet swept at 25, 50 and 100 m: the replay needs the private corpus.
+pub const RECUT_END_M: f64 = 50.0;
+
+fn default_recut_end_m() -> f64 {
+    RECUT_END_M
+}
+
+/// The farther of the two end gaps between lines `a` and `b`, the ends matched
+/// in whichever direction fits, so a reversal alone moves nothing.
+fn end_move_m(a: &[GpsPoint], b: &[GpsPoint]) -> f64 {
+    use crate::geo_utils::haversine_distance as gap;
+    let (Some(a0), Some(a1), Some(b0), Some(b1)) = (a.first(), a.last(), b.first(), b.last())
+    else {
+        return 0.0;
+    };
+    let same = gap(a0, b0).max(gap(a1, b1));
+    let reversed = gap(a0, b1).max(gap(a1, b0));
+    same.min(reversed)
+}
+
 fn default_tombstone_horizon_steps() -> u64 {
     TOMBSTONE_HORIZON_STEPS
 }
@@ -197,7 +236,7 @@ fn between(line: &[GpsPoint], i: usize, t: f64) -> GpsPoint {
 /// both-empty is vacuously full coverage: a degenerate detector output carries
 /// its held copy instead of dissolving and re-minting an id every detect. One
 /// empty side against real ground is no evidence of sharing and scores 0.
-fn coverage(samples: &[GpsPoint], line: &[GpsPoint], tol_m: f64) -> f64 {
+pub(crate) fn coverage(samples: &[GpsPoint], line: &[GpsPoint], tol_m: f64) -> f64 {
     if samples.is_empty() && line.is_empty() {
         return 1.0;
     }
@@ -234,6 +273,13 @@ pub(crate) fn coverage_distance_evals() -> u64 {
 /// and the sum equal the plain double scan (the oracle tests pin both) at
 /// O(A + B) instead of O(A x B).
 pub(crate) fn covered_within(samples: &[GpsPoint], line: &[GpsPoint], tol_m: f64) -> (usize, f64) {
+    let distances = covered_distances(samples, line, tol_m);
+    (distances.len(), distances.iter().sum())
+}
+
+/// The distance to the line of each sample that lies within `tol_m` of it, in
+/// sample order. [`covered_within`] counts and sums these.
+pub(crate) fn covered_distances(samples: &[GpsPoint], line: &[GpsPoint], tol_m: f64) -> Vec<f64> {
     let cell_lat = tol_m / 110_574.0;
     let max_abs_lat = samples
         .iter()
@@ -255,8 +301,7 @@ pub(crate) fn covered_within(samples: &[GpsPoint], line: &[GpsPoint], tol_m: f64
             .push(p);
     }
     let mut evals = 0u64;
-    let mut covered = 0usize;
-    let mut distance_sum = 0.0;
+    let mut distances = Vec::new();
     for s in samples {
         let (cy, cx) = key(s.latitude, s.longitude);
         let mut nearest = f64::INFINITY;
@@ -271,12 +316,39 @@ pub(crate) fn covered_within(samples: &[GpsPoint], line: &[GpsPoint], tol_m: f64
             }
         }
         if nearest <= tol_m {
-            covered += 1;
-            distance_sum += nearest;
+            distances.push(nearest);
         }
     }
     DISTANCE_EVALS.with(|c| c.set(c.get() + evals));
-    (covered, distance_sum)
+    distances
+}
+
+/// How far `line` runs beside `held` where both cover the same stretch, at
+/// [`RECUT_SIDEWAYS_PERCENTILE`]. The part of `line` past either end of
+/// `held` is left out: it runs off the held line's end rather than beside it,
+/// and on a short section it would read an end move as a sideways one. `None`
+/// when the lines share no ground.
+pub(crate) fn sideways_of_held(line: &[GpsPoint], held: &[GpsPoint]) -> Option<f64> {
+    let (Some(first), Some(last)) = (held.first(), held.last()) else {
+        return None;
+    };
+    let nearest = |to: &GpsPoint| {
+        line.iter()
+            .enumerate()
+            .min_by(|a, b| {
+                haversine_distance(a.1, to)
+                    .total_cmp(&haversine_distance(b.1, to))
+                    .then(a.0.cmp(&b.0))
+            })
+            .map(|(i, _)| i)
+    };
+    let (Some(a), Some(b)) = (nearest(first), nearest(last)) else {
+        return None;
+    };
+    let (lo, hi) = (a.min(b), a.max(b));
+    // A loop's ends meet, so its span between them is empty: read it whole.
+    let span = if hi > lo { &line[lo..=hi] } else { line };
+    crate::sections::sideways_offset(span, held, RECUT_SIDEWAYS_PERCENTILE)
 }
 
 /// Whether two grounds describe the same corridor: a majority of either lies
@@ -989,6 +1061,15 @@ pub struct HysteresisParams {
     /// bytes are unchanged and every decode takes the current value.
     #[serde(skip, default = "default_split_shed_share")]
     pub split_shed_share: f64,
+    /// Metres a carried line may run beside the held line and still adopt at
+    /// once; see [`RECUT_SIDEWAYS_M`]. A tuning like `split_shed_share`, never
+    /// written to the registry blob.
+    #[serde(skip, default = "default_recut_sideways_m")]
+    pub recut_sideways_m: f64,
+    /// Metres an end of a carried line may lie from the held line's and still
+    /// adopt at once; see [`RECUT_END_M`]. Never written to the registry blob.
+    #[serde(skip, default = "default_recut_end_m")]
+    pub recut_end_m: f64,
 }
 
 impl Default for HysteresisParams {
@@ -1000,6 +1081,8 @@ impl Default for HysteresisParams {
             merge_size_ratio: 0.3,
             tombstone_horizon_steps: TOMBSTONE_HORIZON_STEPS,
             split_shed_share: SPLIT_SHED_SHARE,
+            recut_sideways_m: RECUT_SIDEWAYS_M,
+            recut_end_m: RECUT_END_M,
         }
     }
 }
@@ -1081,6 +1164,18 @@ pub struct StepOutcome {
     /// `recut_applied` is its length; the adopted geometry is the resolution
     /// carrying each id.
     pub recut_ids: Vec<String>,
+    /// What each fired re-cut waited for, parallel to `recut_ids`. An
+    /// adoption that agreed at once waited for nothing and is not listed.
+    pub recut_confirmations: Vec<Confirmations>,
+}
+
+/// The detects that confirmed a fired re-cut and the `k` it needed. A step
+/// standing for several arrivals confirms it with each, so `reached` can pass
+/// `needed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Confirmations {
+    pub reached: u8,
+    pub needed: u8,
 }
 
 /// How one candidate entered the visible view this step. The mirroring
@@ -1676,10 +1771,15 @@ impl HysteresisState {
     }
 
     /// Whether a carried candidate is adopted outright rather than debounced:
-    /// the extents agree, the batch counts no fewer passes over the new line
-    /// and the caller reports no loss of its own. Its negation is a material
-    /// re-cut, which is both what [`Self::apply_carry`] debounces and what the
-    /// step's second plan pass competes on the matched candidate.
+    /// the extents agree, the line stays within the sideways bar of the held
+    /// line, the batch counts no fewer passes over the new line and the
+    /// caller reports no loss of its own. Its negation is a material re-cut,
+    /// which is both what [`Self::apply_carry`] debounces and what the step's
+    /// second plan pass competes on the matched candidate.
+    ///
+    /// The bar is read against the held line, never the last target, so two
+    /// paths a few metres apart cannot take turns being drawn. A move that is
+    /// sustained still lands after `k` arrivals.
     fn adopts_outright(
         &self,
         held: &HeldSection,
@@ -1688,13 +1788,15 @@ impl HysteresisState {
     ) -> bool {
         mutual_overlap(&held.polyline, &cand.polyline) >= self.params.recut_agreement
             && cand.visit_count >= held.visit_count
+            && sideways_of_held(&cand.polyline, &held.polyline)
+                .is_none_or(|m| m <= self.params.recut_sideways_m)
+            && end_move_m(&held.polyline, &cand.polyline) < self.params.recut_end_m
             && !loses()
     }
 
     /// Decide a carried section: fold visits immediately; adopt geometry now
-    /// when the extents agree, the batch counts no fewer passes over the new
-    /// line and the caller reports no loss of its own, otherwise debounce
-    /// the re-cut and keep the old geometry until it sustains `k`.
+    /// when [`Self::adopts_outright`] holds, otherwise debounce the re-cut
+    /// and keep the old geometry until it sustains `k`.
     ///
     /// The visit floor is what makes agreement a free update. The overlap
     /// tolerance admits a line that grew by a lane-width's worth at each
@@ -1748,6 +1850,10 @@ impl HysteresisState {
         if streak >= k {
             out.recut_applied += 1;
             out.recut_ids.push(id.to_string());
+            out.recut_confirmations.push(Confirmations {
+                reached: streak,
+                needed: k,
+            });
             // The count follows the geometry it fired with. Holding the old
             // maximum would read the settled line as a fresh loss on the
             // next step, and re-fire every k steps for ever.
@@ -3491,7 +3597,11 @@ mod tests {
     #[test]
     fn an_agreeing_extent_that_keeps_its_visits_adopts_at_once() {
         let p = line(46.0, 7.0, 100);
-        let mut state = HysteresisState::default();
+        // These cut 55 m off an end; the end bar is not under test here.
+        let mut state = HysteresisState::new(HysteresisParams {
+            recut_end_m: f64::INFINITY,
+            ..HysteresisParams::default()
+        });
         let (_, r) = state.step_assign(&[cand(p.clone(), 20)]);
         let id = r[0].id.clone();
         let (out, r) = state.step_assign(&[cand(p[..95].to_vec(), 20)]);
@@ -3527,7 +3637,11 @@ mod tests {
     #[test]
     fn fates_mirror_ground_adoption() {
         let p = line(46.0, 7.0, 100);
-        let mut state = HysteresisState::default();
+        // These cut 55 m off an end; the end bar is not under test here.
+        let mut state = HysteresisState::new(HysteresisParams {
+            recut_end_m: f64::INFINITY,
+            ..HysteresisParams::default()
+        });
         let (_, r) = state.step_assign(&[cand(p.clone(), 5)]);
         assert_eq!(r[0].fate, CandidateFate::Minted);
         let id = r[0].id.clone();

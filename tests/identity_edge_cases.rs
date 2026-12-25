@@ -14,9 +14,9 @@
 use tracematch::geo_utils::haversine_distance;
 use tracematch::sections::{CARRY_COVERAGE, DEFAULT_K, GROUND_TOL_M};
 use tracematch::{
-    CandidateFate, CandidateSection, Decision, GpsPoint, HysteresisParams, HysteresisState,
-    PriorSection, RetireReason, Retirement, StepOutcome, mutual_overlap, plan_identity,
-    shares_ground,
+    CandidateFate, CandidateSection, Confirmations, Decision, GpsPoint, HysteresisParams,
+    HysteresisState, PriorSection, RetireReason, Retirement, StepOutcome, mutual_overlap,
+    plan_identity, shares_ground,
 };
 
 // ============================================================================
@@ -215,6 +215,8 @@ fn recut_agreement_boundary_is_inclusive() {
     assert!(mutual_overlap(&full, &below) < boundary);
     let params = HysteresisParams {
         recut_agreement: boundary,
+        // Agreement is under test, not the end bar.
+        recut_end_m: f64::INFINITY,
         ..HysteresisParams::default()
     };
 
@@ -658,6 +660,66 @@ fn fired_changes_report_ids_and_reasons() {
     assert_eq!(state.ground_of(&d_id), Some(d_half.as_slice()));
 }
 
+/// Scenario: a held corridor is halved for k detects, then a second corridor
+/// is halved by one step credited with more arrivals than k, and a third
+/// grows by a few metres at one end.
+/// Expected behaviour: each fired re-cut reports the confirmations it reached
+/// and the k it needed, beside its id. The agreeing growth adopts with no
+/// confirmation to report.
+#[test]
+fn a_fired_recut_reports_its_confirmations() {
+    let a = north(46.0, 7.0, 100);
+    let b = north(46.0, 7.02, 100);
+    let c = north(46.0, 7.04, 100);
+    let a_half: Vec<GpsPoint> = a[..50].to_vec();
+    let b_half: Vec<GpsPoint> = b[..50].to_vec();
+
+    let mut state = HysteresisState::default();
+    let (_, r) = state.step_assign(&[cand(a.clone(), 5), cand(b.clone(), 5)]);
+    let (a_id, b_id) = (r[0].id.clone(), r[1].id.clone());
+
+    let batch = vec![cand(a_half.clone(), 6), cand(b.clone(), 5)];
+    for _ in 0..(DEFAULT_K - 1) {
+        let out = state.step(&batch);
+        assert!(out.recut_confirmations.is_empty(), "nothing fired yet");
+    }
+    let out = state.step(&batch);
+    assert_eq!(out.recut_ids, vec![a_id]);
+    assert_eq!(
+        out.recut_confirmations,
+        vec![Confirmations {
+            reached: DEFAULT_K,
+            needed: DEFAULT_K,
+        }],
+        "the re-cut waited k detects, one each"
+    );
+
+    let credited = u32::from(DEFAULT_K) + 2;
+    let (out, _) = state.step_assign_credited(
+        &[cand(a_half, 6), cand(b_half, 6)],
+        &|_, _| false,
+        &|_, _| credited,
+    );
+    assert_eq!(out.recut_ids, vec![b_id]);
+    assert_eq!(
+        out.recut_confirmations,
+        vec![Confirmations {
+            reached: DEFAULT_K + 2,
+            needed: DEFAULT_K,
+        }],
+        "one step standing for more arrivals than k confirms it with each"
+    );
+
+    let mut state = HysteresisState::default();
+    state.step(&[cand(c[..97].to_vec(), 5)]);
+    let (out, r) = state.step_assign(&[cand(c[..100].to_vec(), 6)]);
+    assert_eq!(r[0].fate, CandidateFate::CarriedAdopted);
+    assert!(
+        out.recut_confirmations.is_empty(),
+        "an adoption that waited for nothing reports no confirmation"
+    );
+}
+
 // ============================================================================
 // Mid-debounce competition
 // ============================================================================
@@ -1044,4 +1106,162 @@ fn a_sibling_the_re_cut_trunk_still_covers_names_its_parent() {
         Some(trunk_id.as_str()),
         "a sibling the re-cut trunk still covers records the trunk as its parent"
     );
+}
+
+// ============================================================================
+// Sideways moves debounce like any material re-cut
+// ============================================================================
+
+/// `line` moved `metres` east, each point at its own latitude's scale.
+fn beside(line: &[GpsPoint], metres: f64) -> Vec<GpsPoint> {
+    line.iter()
+        .map(|p| {
+            let per_deg = 111_320.0 * p.latitude.to_radians().cos();
+            GpsPoint::new(p.latitude, p.longitude + metres / per_deg)
+        })
+        .collect()
+}
+
+/// Scenario: a 2 km section's batch line alternates between the held path
+/// and one 15 m beside it, then stays beside it for three arrivals. A second
+/// library gets the same three arrivals in one step credited with all three.
+/// Expected behaviour: the alternation never moves the held line. The third
+/// arrival in a row beside it fires one re-cut, and the credited step ends on
+/// the same line.
+#[test]
+fn a_sideways_move_waits_for_k_arrivals_however_they_arrive() {
+    let held = north(46.0, 7.0, 182);
+    let moved = beside(&held, 15.0);
+    assert!(mutual_overlap(&held, &moved) >= tracematch::sections::RECUT_AGREEMENT);
+
+    let mut state = HysteresisState::default();
+    let (_, r) = state.step_assign(&[cand(held.clone(), 10)]);
+    let id = r[0].id.clone();
+    for step in 0..6 {
+        let line = if step % 2 == 0 { &moved } else { &held };
+        let (out, r) = state.step_assign(&[cand(line.clone(), 10)]);
+        assert_eq!(r[0].id, id);
+        assert_eq!(
+            out.recut_applied, 0,
+            "step {step}: an alternation never fires"
+        );
+        assert!(
+            state.ground_of(&id) == Some(held.as_slice()),
+            "step {step}: the held line never changes"
+        );
+    }
+
+    for arrival in 1..DEFAULT_K {
+        let (out, r) = state.step_assign(&[cand(moved.clone(), 10)]);
+        assert_eq!(r[0].fate, CandidateFate::CarriedFrozen, "arrival {arrival}");
+        assert_eq!(out.recut_applied, 0);
+        assert!(state.ground_of(&id) == Some(held.as_slice()));
+    }
+    let (out, r) = state.step_assign(&[cand(moved.clone(), 10)]);
+    assert_eq!(r[0].fate, CandidateFate::CarriedAdopted);
+    assert_eq!(
+        out.recut_ids,
+        vec![id.clone()],
+        "the third in a row fires one re-cut"
+    );
+    assert!(state.ground_of(&id) == Some(moved.as_slice()));
+
+    let mut bulk = HysteresisState::default();
+    let (_, r) = bulk.step_assign(&[cand(held.clone(), 10)]);
+    let bulk_id = r[0].id.clone();
+    let three = |_: &str, _: tracematch::PendingChange<'_>| u32::from(DEFAULT_K);
+    let (out, _) = bulk.step_assign_credited(&[cand(moved.clone(), 10)], &|_, _| false, &three);
+    assert_eq!(out.recut_ids, vec![bulk_id.clone()]);
+    assert!(
+        bulk.ground_of(&bulk_id) == state.ground_of(&id),
+        "one at a time and together end on the same line"
+    );
+}
+
+/// `line` with its far end run `metres` further on, along its heading.
+fn extended(line: &[GpsPoint], metres: f64) -> Vec<GpsPoint> {
+    let mut out = line.to_vec();
+    let last = &line[line.len() - 1];
+    out.push(GpsPoint::new(
+        last.latitude + metres / 111_320.0,
+        last.longitude,
+    ));
+    out
+}
+
+/// Scenario: a 2 km section's batch line alternates between the held path
+/// and one that runs 80 m further at the far end, then stays so for three
+/// arrivals. A second library gets the same three arrivals in one step
+/// credited with all three.
+/// Expected behaviour: the alternation never moves the held line. The third
+/// arrival in a row fires one re-cut, and the credited step ends on the same
+/// line.
+#[test]
+fn an_end_move_of_fifty_metres_waits_for_k_arrivals_however_they_arrive() {
+    let held = north(46.0, 7.0, 182);
+    let longer = extended(&held, 80.0);
+    assert!(mutual_overlap(&held, &longer) >= tracematch::sections::RECUT_AGREEMENT);
+
+    let mut state = HysteresisState::default();
+    let (_, r) = state.step_assign(&[cand(held.clone(), 10)]);
+    let id = r[0].id.clone();
+    for step in 0..6 {
+        let line = if step % 2 == 0 { &longer } else { &held };
+        let (out, r) = state.step_assign(&[cand(line.clone(), 10)]);
+        assert_eq!(r[0].id, id);
+        assert_eq!(
+            out.recut_applied, 0,
+            "step {step}: an alternation never fires"
+        );
+        assert!(
+            state.ground_of(&id) == Some(held.as_slice()),
+            "step {step}: the held line never changes"
+        );
+    }
+
+    for arrival in 1..DEFAULT_K {
+        let (out, r) = state.step_assign(&[cand(longer.clone(), 10)]);
+        assert_eq!(r[0].fate, CandidateFate::CarriedFrozen, "arrival {arrival}");
+        assert_eq!(out.recut_applied, 0);
+        assert!(state.ground_of(&id) == Some(held.as_slice()));
+    }
+    let (out, r) = state.step_assign(&[cand(longer.clone(), 10)]);
+    assert_eq!(r[0].fate, CandidateFate::CarriedAdopted);
+    assert_eq!(out.recut_ids, vec![id.clone()]);
+    assert!(state.ground_of(&id) == Some(longer.as_slice()));
+
+    let mut bulk = HysteresisState::default();
+    let (_, r) = bulk.step_assign(&[cand(held.clone(), 10)]);
+    let bulk_id = r[0].id.clone();
+    let three = |_: &str, _: tracematch::PendingChange<'_>| u32::from(DEFAULT_K);
+    let (out, _) = bulk.step_assign_credited(&[cand(longer.clone(), 10)], &|_, _| false, &three);
+    assert_eq!(out.recut_ids, vec![bulk_id.clone()]);
+    assert!(bulk.ground_of(&bulk_id) == state.ground_of(&id));
+}
+
+/// Scenario: a short section's batch line runs 8 m beside it, then one that
+/// reaches 45 m past one end and stops 45 m short of the other.
+/// Expected behaviour: both adopt at once. A move within the bar, or one at
+/// the ends alone, is a free update.
+#[test]
+fn a_small_sideways_move_or_an_end_move_adopts_at_once() {
+    let held = north(46.0, 7.0, 37);
+    let mut state = HysteresisState::default();
+    let (_, r) = state.step_assign(&[cand(held.clone(), 10)]);
+    let id = r[0].id.clone();
+
+    let near = beside(&held, 8.0);
+    let (out, r) = state.step_assign(&[cand(near.clone(), 10)]);
+    assert_eq!(r[0].fate, CandidateFate::CarriedAdopted);
+    assert_eq!(out.recut_applied, 0);
+    assert!(state.ground_of(&id) == Some(near.as_slice()));
+
+    let shifted = north(46.0004, 7.0, 37);
+    let shifted = beside(&shifted, 8.0);
+    assert!(mutual_overlap(&near, &shifted) >= tracematch::sections::RECUT_AGREEMENT);
+    let (out, r) = state.step_assign(&[cand(shifted.clone(), 10)]);
+    assert_eq!(r[0].fate, CandidateFate::CarriedAdopted);
+    assert_eq!(out.recut_applied, 0);
+    assert!(state.ground_of(&id) == Some(shifted.as_slice()));
+    assert_eq!(state.pending_len(), 0);
 }

@@ -42,7 +42,7 @@ pub use portions::{
     PreparedLine, find_all_track_portions, find_all_track_portions_with_gap, line_match_cell_m,
     track_portions,
 };
-pub use rtree::{IndexedPoint, build_rtree};
+pub use rtree::{IndexedPoint, PointIndex, build_rtree};
 pub use traces::{
     extract_activity_passes, extract_activity_trace, extract_all_activity_pass_slices,
     extract_all_activity_traces, longest_pass_per_activity,
@@ -51,11 +51,11 @@ pub use traces::{
 // batch catalogue. tracematch decides which candidate inherits which prior id;
 // the engine owns the id strings and the persistence.
 pub use identity::{
-    ANCHOR_CELL_M, CARRY_COVERAGE, CandidateFate, CandidateResolution, CandidateSection, DEFAULT_K,
-    Decision, GROUND_TOL_M, HysteresisParams, HysteresisState, IdentityParams, IdentityPlan,
-    PendingChange, PriorSection, RECUT_AGREEMENT, RetireReason, Retirement, StepOutcome,
-    earth_cell, identity_plans_run, mutual_overlap, plan_identity, plan_identity_tuned,
-    section_heart, shares_ground,
+    ANCHOR_CELL_M, CARRY_COVERAGE, CandidateFate, CandidateResolution, CandidateSection,
+    Confirmations, DEFAULT_K, Decision, GROUND_TOL_M, HysteresisParams, HysteresisState,
+    IdentityParams, IdentityPlan, PendingChange, PriorSection, RECUT_AGREEMENT, RECUT_SIDEWAYS_M,
+    RetireReason, Retirement, StepOutcome, earth_cell, identity_plans_run, mutual_overlap,
+    plan_identity, plan_identity_tuned, resample_by_arc, section_heart, shares_ground,
 };
 // Named-corridor resolution scoring: the pure layer decides
 // which visible section carries a name; the engine owns intent storage and
@@ -63,7 +63,7 @@ pub use identity::{
 pub use naming::{
     CORE_FLOOR_M, CORE_TRIM_FRAC, COVERAGE_TIE, DIRECTION_TOL_DEG, NamedCandidate, NamedScore,
     OFFSET_CEILING_M, PART_FLOOR, coverage_and_offset, score_named_candidate, select_candidate,
-    split_direction, trim_core,
+    sideways_offset, split_direction, trim_core,
 };
 
 #[cfg(feature = "counters")]

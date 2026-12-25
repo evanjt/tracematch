@@ -1073,8 +1073,8 @@ fn compute_matches_and_split<R: MemberReads>(
         }
         let group = &group;
 
-        // Check if this group should be split
-        let split_groups = split_divergent_routes(group, &matches, reads);
+        // Check if this group should be split, and each divergent side again
+        let split_groups = split_until_settled(group, &matches, reads);
 
         if split_groups.len() == 1 {
             // No split occurred - use original group and matches
@@ -1100,6 +1100,29 @@ fn compute_matches_and_split<R: MemberReads>(
         groups: final_groups,
         activity_matches,
     }
+}
+
+/// Split a group, then split the divergent side again round its own representative, until
+/// each part holds or has fewer than `MIN_SPLIT_GROUP_SIZE` members matching its
+/// representative. Every member stays in exactly one part. Each divergent part is smaller
+/// than the group it came from, so this ends.
+fn split_until_settled<R: MemberReads>(
+    group: &RouteGroup,
+    matches: &[ActivityMatchInfo],
+    reads: &mut R,
+) -> Vec<RouteGroup> {
+    let mut parts = split_divergent_routes(group, matches, &*reads);
+    if parts.len() == 1 {
+        return parts;
+    }
+    let divergent = parts.pop().expect("a split has a divergent side");
+    match reads.measure(&divergent.activity_ids, &divergent.representative_id) {
+        Some(divergent_matches) => {
+            parts.extend(split_until_settled(&divergent, &divergent_matches, reads));
+        }
+        None => parts.push(divergent),
+    }
+    parts
 }
 
 /// One member's match to a representative, both already prepared. `None`
@@ -1361,6 +1384,18 @@ fn split_divergent_routes<R: MemberReads>(
         .map(|m| m.activity_id.as_str())
         .collect();
 
+    // A member the representative did not match at all has no percentage, but it is still a
+    // member. It joins the divergent side so the split never drops an activity, and it counts
+    // towards the size of that side.
+    let compared: HashSet<&str> = matches.iter().map(|m| m.activity_id.as_str()).collect();
+    low_match.extend(
+        group
+            .activity_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !compared.contains(id)),
+    );
+
     // If not enough low-match activities to form a group, keep as-is
     if low_match.len() < MIN_SPLIT_GROUP_SIZE {
         return vec![group.clone()];
@@ -1371,17 +1406,6 @@ fn split_divergent_routes<R: MemberReads>(
     if high_match.len() < MIN_SPLIT_GROUP_SIZE {
         return vec![group.clone()];
     }
-
-    // A member the representative did not match at all has no percentage, but it is still a
-    // member. It joins the divergent side so the split never drops an activity.
-    let compared: HashSet<&str> = matches.iter().map(|m| m.activity_id.as_str()).collect();
-    low_match.extend(
-        group
-            .activity_ids
-            .iter()
-            .map(String::as_str)
-            .filter(|id| !compared.contains(id)),
-    );
     debug_assert_eq!(
         high_match.len() + low_match.len(),
         group.activity_ids.len(),
@@ -1430,26 +1454,42 @@ fn split_divergent_routes<R: MemberReads>(
 }
 
 /// Members compared in `find_best_representative`. The comparison is quadratic in the
-/// members, so a larger group is thinned to this many, evenly spaced through its
-/// sorted ids.
+/// members, so a larger group is thinned to this many, the ones whose ids hash lowest.
 const REPRESENTATIVE_SAMPLE_SIZE: usize = 24;
 
+/// How far below the best mean match a member may sit and still be a candidate.
+/// Among the candidates the lowest id wins, so a near tie does not flip with every
+/// arrival.
+const REPRESENTATIVE_MARGIN: f64 = 5.0;
+
+/// FNV-1a with a final mix so near-identical ids spread, fixed so the sample is the
+/// same on every platform and release.
+fn id_hash(id: &str) -> u64 {
+    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let hash = (hash ^ (hash >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^ (hash >> 33)
+}
+
 /// The members a representative is chosen among: every one, or for a group
-/// over `REPRESENTATIVE_SAMPLE_SIZE` members that many, evenly spaced through
-/// them.
+/// over `REPRESENTATIVE_SAMPLE_SIZE` members the ones whose ids hash lowest, in id
+/// order. A new member displaces at most one of them, and which ids sort first
+/// does not matter.
 fn representative_sample<'m>(members: &[&'m str]) -> Vec<&'m str> {
-    if members.len() > REPRESENTATIVE_SAMPLE_SIZE {
-        (0..REPRESENTATIVE_SAMPLE_SIZE)
-            .map(|i| members[i * members.len() / REPRESENTATIVE_SAMPLE_SIZE])
-            .collect()
-    } else {
-        members.to_vec()
+    let mut sample = members.to_vec();
+    if sample.len() > REPRESENTATIVE_SAMPLE_SIZE {
+        sample.sort_by_key(|id| (id_hash(id), *id));
+        sample.truncate(REPRESENTATIVE_SAMPLE_SIZE);
     }
+    sample.sort_unstable();
+    sample
 }
 
 /// Find the best representative for a group of activities.
-/// Returns the activity with highest average checkpoint match to the others, which for
-/// a group over `REPRESENTATIVE_SAMPLE_SIZE` members is an evenly spaced sample of them.
+/// Returns the lowest id among the activities whose average checkpoint match to the
+/// others is within `REPRESENTATIVE_MARGIN` of the best, which for a group over
+/// `REPRESENTATIVE_SAMPLE_SIZE` members is a hashed sample of them.
 fn find_best_representative(
     members: &[&str],
     sig_map: &HashMap<&str, &RouteSignature>,
@@ -1463,8 +1503,7 @@ fn find_best_representative(
     }
     let activity_ids = representative_sample(members);
 
-    let mut best_id = activity_ids[0];
-    let mut best_avg_match = 0.0;
+    let mut averages: Vec<(&str, f64)> = Vec::with_capacity(activity_ids.len());
 
     for &candidate_id in &activity_ids {
         let candidate_sig = match sig_map.get(candidate_id) {
@@ -1494,11 +1533,16 @@ fn find_best_representative(
             0.0
         };
 
-        if avg_match > best_avg_match {
-            best_avg_match = avg_match;
-            best_id = candidate_id;
-        }
+        averages.push((candidate_id, avg_match));
     }
+
+    let best_avg_match = averages.iter().map(|&(_, avg)| avg).fold(0.0, f64::max);
+    let best_id = averages
+        .iter()
+        .filter(|&&(_, avg)| avg >= best_avg_match - REPRESENTATIVE_MARGIN)
+        .map(|&(id, _)| id)
+        .min()
+        .unwrap_or(activity_ids[0]);
 
     best_id.to_string()
 }

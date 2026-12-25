@@ -26,7 +26,7 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup toolchain install
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: bench
 

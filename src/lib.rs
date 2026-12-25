@@ -83,15 +83,16 @@ pub mod scenarios;
 #[doc(hidden)]
 pub use sections::FoldWork;
 pub use sections::{
-    BoundaryReason, BoundaryRecord, CandidateFate, CandidateResolution, CandidateSection, Decision,
-    DetectInput, Detection, FoldStopped, FrequentSection, HysteresisParams, HysteresisState,
-    IdentityParams, IdentityPlan, IncrementalResult, PendingChange, PreparedLine, PriorSection,
-    RetireReason, Retirement, SectionConfig, SectionEvidenceCache, SectionGeometryChange,
-    SectionMergedAway, SectionPortion, SectionUpdatePolicy, StepOutcome, Tunables,
-    confirmed_lift_spans_tuned, detect_batch, detect_fold, detect_sections,
-    detect_sections_incremental, dominant_sport, earth_cell, find_all_track_portions, lift_spans,
-    lift_spans_tuned, line_match_cell_m, mutual_overlap, plan_identity, plan_identity_tuned,
-    required_visits_for_length, section_heart, self_pass_penalty, shares_ground, track_portions,
+    BoundaryReason, BoundaryRecord, CandidateFate, CandidateResolution, CandidateSection,
+    Confirmations, Decision, DetectInput, Detection, FoldStopped, FrequentSection,
+    HysteresisParams, HysteresisState, IdentityParams, IdentityPlan, IncrementalResult,
+    PendingChange, PreparedLine, PriorSection, RetireReason, Retirement, SectionConfig,
+    SectionEvidenceCache, SectionGeometryChange, SectionMergedAway, SectionPortion,
+    SectionUpdatePolicy, StepOutcome, Tunables, confirmed_lift_spans_tuned, detect_batch,
+    detect_fold, detect_sections, detect_sections_incremental, dominant_sport, earth_cell,
+    find_all_track_portions, lift_spans, lift_spans_tuned, line_match_cell_m, mutual_overlap,
+    plan_identity, plan_identity_tuned, required_visits_for_length, section_heart,
+    self_pass_penalty, shares_ground, track_portions,
 };
 pub use sections::{
     Enrichment, RankCandidate, RankFeatures, RankMember, RankOuting, RankTraversal, SectionClass,
@@ -473,7 +474,8 @@ impl Default for MatchConfig {
 pub struct RouteGroup {
     /// Unique identifier for this group: the Union-Find root of its members.
     /// Union by rank can make any member the root, not only the first. A group
-    /// split off an existing one takes that group's id with `_split` appended.
+    /// split off an existing one takes that group's id with `_split` appended,
+    /// and a part split again off that one appends `_split` once more.
     pub group_id: String,
     /// ID of the representative activity: the existing representative while it
     /// is still a member, otherwise the sorted-first member. A split-off group

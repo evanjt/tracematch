@@ -36,8 +36,12 @@ esac
 [ -n "$staged" ] || exit 0
 
 # Track formats, including the compressed and archived forms, and .plt, which
-# is what GeoLife ships.
-blocked="$(echo "$staged" | grep -iE '\.(gpx|fit|tcx|kml|plt|db|sqlite3?)(\.(gz|bz2|xz|zip))?$' || true)"
+# is what GeoLife ships. Databases come with them: a SQLite library in any name,
+# its -wal, -shm and -journal sidecars, the copy the engine quarantines as
+# <db>.corrupt-*, a whole-library export and an encrypted sealed archive. A
+# library or an archive is whole in its own file, and a sidecar holds recent
+# pages, so each is as private as the database it came from.
+blocked="$(echo "$staged" | grep -iE '\.(gpx|fit|tcx|kml|plt|db|sqlite3?|veloqdb|veloq|sealed)(\.(gz|bz2|xz|zip))?$|\.(db|veloqdb)-(wal|shm|journal)$|\.(db|sqlite3?|veloqdb)\.corrupt-[^/]*$' || true)"
 
 # Corpus directories, whatever they hold and whatever it is named.
 blocked="$blocked

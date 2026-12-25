@@ -203,6 +203,131 @@ fn the_sequential_batch_path_splits_a_ride_that_diverges_in_the_middle() {
     assert_detours_split_from_direct_rides(&result);
 }
 
+/// Two loops either side of the direct line, each ridden twice, beside three direct rides.
+fn two_loops_and_a_direct_route() -> Vec<RouteSignature> {
+    let (mut signatures, _) = direct_group();
+    for (name, peak) in [("north", DETOUR_PEAK_DEG), ("south", -DETOUR_PEAK_DEG)] {
+        signatures.extend(
+            (0..2).map(|i| signature(&format!("{name}_{i}"), &route(peak, i as f64 * 0.000_01))),
+        );
+    }
+    signatures
+}
+
+/// The rides of each group, sorted, the groups sorted.
+fn members_by_group(result: &GroupingResult) -> Vec<Vec<String>> {
+    let mut groups: Vec<Vec<String>> = result
+        .groups
+        .iter()
+        .map(|g| {
+            let mut ids = g.activity_ids.clone();
+            ids.sort();
+            ids
+        })
+        .collect();
+    groups.sort();
+    groups
+}
+
+fn assert_one_group_per_loop(result: &GroupingResult) {
+    let ids: Vec<String> = result.groups.iter().map(|g| g.group_id.clone()).collect();
+    let mut unique = ids.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), ids.len(), "each part has its own id: {ids:?}");
+    assert_eq!(
+        members_by_group(result),
+        vec![
+            vec!["direct_0", "direct_1", "direct_2"],
+            vec!["north_0", "north_1"],
+            vec!["south_0", "south_1"],
+        ],
+        "one group per loop, no ride dropped"
+    );
+}
+
+#[test]
+fn the_divergent_side_is_split_again_so_two_loops_do_not_share_a_group() {
+    let signatures = two_loops_and_a_direct_route();
+    assert_one_group_per_loop(&group_signatures_parallel_with_matches(
+        &signatures,
+        &MatchConfig::default(),
+    ));
+    assert_one_group_per_loop(&group_signatures_with_matches(
+        &signatures,
+        &MatchConfig::default(),
+    ));
+}
+
+#[test]
+fn adding_rides_one_at_a_time_ends_with_one_group_per_loop() {
+    let config = MatchConfig::default();
+    let all = two_loops_and_a_direct_route();
+    let mut held: Vec<RouteSignature> = all[..3].to_vec();
+    let mut groups = group_signatures_parallel(&held, &config);
+    let mut result = None;
+    for next in &all[3..] {
+        let r = group_incremental_with_matches(std::slice::from_ref(next), &groups, &held, &config);
+        held.push(next.clone());
+        groups = r.groups.clone();
+        result = Some(r);
+    }
+    assert_one_group_per_loop(&result.expect("rides were added"));
+}
+
+#[test]
+fn a_group_already_fused_across_two_loops_parts_when_a_ride_is_added() {
+    let config = MatchConfig::default();
+    let all = two_loops_and_a_direct_route();
+    let mut fused = group_signatures_parallel(&all[..3], &config).remove(0);
+    fused.activity_ids = all[..7].iter().map(|s| s.activity_id.clone()).collect();
+    fused.custom_name = Some("Ridge loop".to_string());
+
+    let extra = signature("direct_3", &route(0.0, 0.000_04));
+    let result = group_incremental_with_matches(&[extra], &[fused], &all[..7], &config);
+
+    assert_eq!(
+        members_by_group(&result),
+        vec![
+            vec!["direct_0", "direct_1", "direct_2", "direct_3"],
+            vec!["north_0", "north_1"],
+            vec!["south_0", "south_1"],
+        ]
+    );
+}
+
+#[test]
+fn members_the_representative_does_not_match_at_all_count_towards_the_split() {
+    let config = MatchConfig::default();
+    let (mut held, groups) = direct_group();
+    // One ride the representative reads below the split threshold, and two on a bulge so far
+    // out that it reads no percentage for them at all.
+    held.push(signature("detour_0", &route(DETOUR_PEAK_DEG, 0.0)));
+    held.extend(
+        (0..2).map(|i| signature(&format!("wide_{i}"), &route(0.006, i as f64 * 0.000_01))),
+    );
+    let mut fused = groups[0].clone();
+    fused.activity_ids = held.iter().map(|s| s.activity_id.clone()).collect();
+
+    let extra = signature("direct_3", &route(0.0, 0.000_04));
+    let result = group_incremental_with_matches(&[extra], &[fused], &held, &config);
+
+    let direct = result
+        .groups
+        .iter()
+        .find(|g| g.activity_ids.iter().any(|id| id == "direct_0"))
+        .expect("the direct rides keep a group");
+    let mut direct_ids = direct.activity_ids.clone();
+    direct_ids.sort();
+    assert_eq!(
+        direct_ids,
+        vec!["direct_0", "direct_1", "direct_2", "direct_3"],
+        "the unmatched rides leave the direct group"
+    );
+    let total: usize = result.groups.iter().map(|g| g.activity_ids.len()).sum();
+    assert_eq!(total, 7, "every ride stays in a group");
+}
+
 /// A signature handed out by a loader, counted while it is held.
 struct Held {
     signature: RouteSignature,
@@ -365,7 +490,10 @@ fn the_resampled_copies_held_at_once_follow_the_workers_not_the_route() {
         one_small <= 3,
         "one worker prepares one existing member at a time: {one_small}"
     );
-    assert_eq!(one_large, one_small, "four times the members, the same peak");
+    assert_eq!(
+        one_large, one_small,
+        "four times the members, the same peak"
+    );
 
     let four = prepared_peak_on(160, 4);
     assert!(

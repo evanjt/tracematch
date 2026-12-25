@@ -219,5 +219,5 @@ fn grouping_digest_and_comparison_count() {
     );
 }
 
-const EXPECTED_DIGESTS: [u64; 3] = [0x42dc9066c725ee16, 0x42dc9066c725ee16, 0x6e440a0abc5d8205];
+const EXPECTED_DIGESTS: [u64; 3] = [0x6c452569f65c6793, 0x6c452569f65c6793, 0xf6c54b5e476400f4];
 const MAX_COMPARE_CALLS: u64 = 850;

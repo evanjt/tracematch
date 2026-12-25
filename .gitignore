@@ -20,6 +20,20 @@ target
 /skeleton_comparison_sections/
 /docs/
 
+# Private databases, and the sidecars and quarantined copies beside them, kept
+# out as scripts/check-no-private-data.sh refuses them.
+*.veloqdb
+*.veloq
+*.db
+*.sealed
+*.veloqdb-wal
+*.veloqdb-shm
+*.veloqdb-journal
+*.db-wal
+*.db-shm
+*.db-journal
+*.db.corrupt-*
+
 # Test fixtures (local data)
 tests/fixtures/raw_traces/
 tests/fixtures/private/

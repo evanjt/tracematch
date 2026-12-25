@@ -53,7 +53,9 @@ expect 0 "nothing staged passes the staged mode" "$clean"
 # unless told not to, which hid it from every rule.
 for path in tests/fixtures/ride.gpx data/export.fit.gz store.sqlite citycorpus/notes.txt \
     corpus/1.txt "citycorpus/Savièse Hiking.gpx" "data/Course à pied.gpx" \
-    tests/fixtures/streams/i1.json tests/fixtures/raw_traces/a.txt private/notes.txt; do
+    tests/fixtures/streams/i1.json tests/fixtures/raw_traces/a.txt private/notes.txt \
+    library.veloqdb nested/routes.db-wal routes.db-shm routes.db.corrupt-1 \
+    backup.sealed export.veloq; do
     tracked="$(fixture "$path")"
     expect 1 "$path tracked fails the whole-tree mode" "$tracked" --all
     expect 0 "$path tracked is not staged, so the staged mode passes" "$tracked"

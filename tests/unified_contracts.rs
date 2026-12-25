@@ -3045,3 +3045,75 @@ fn a_projection_latitude_off_the_lattice_is_snapped_and_absent_changes_nothing()
 fn cluster_lat(tracks: &Tracks, tun: &Tunables) -> f64 {
     tracematch::sections::cluster_projection_lat(tracks.iter().map(|(_, p)| p.as_slice()), tun)
 }
+
+/// `few` outings on a 2 km line and `many` on one 40 m beside it, the
+/// whole corpus moved `dlat` degrees north of the shapes' base latitude.
+fn near_parallel_lines(few: usize, many: usize, dlat: f64) -> Tracks {
+    let line = |name: &str, i: usize, y: f64| {
+        let path = shapes::densify(&[(0.0, y), (2000.0, y)]);
+        (
+            format!("{name}_{i}"),
+            shapes::track(&shapes::wobble(&path, 1.0, i as f64 * 1.7)),
+        )
+    };
+    let tracks: Tracks = (0..few)
+        .map(|i| line("few", i, 0.0))
+        .chain((0..many).map(|i| line("many", i, 40.0)))
+        .collect();
+    shapes::translate_deg(tracks, dlat, 0.0)
+}
+
+/// Whether `a` and `b` each lie within `tol` of the other over `share`
+/// of their points.
+fn draw_each_other(a: &FrequentSection, b: &FrequentSection, tol: f64, share: f64) -> bool {
+    let within = |x: &FrequentSection, y: &FrequentSection| {
+        coverage(&x.polyline, std::slice::from_ref(y), tol) >= share
+    };
+    within(a, b) && within(b, a)
+}
+
+#[test]
+fn two_sections_never_draw_the_same_path() {
+    // Scenario: a quiet line and a busier one 40 m beside it. A cell edge
+    // between close paths can make one road two nodes, and once the first
+    // section's line flips onto the other path both draw it.
+    // Expected behaviour: no two sections cover each other within 10 m.
+    let tracks = near_parallel_lines(15, 40, 0.0);
+    let sections = detect(&tracks);
+    dump(&sections);
+    for (i, a) in sections.iter().enumerate() {
+        for b in &sections[i + 1..] {
+            assert!(
+                !draw_each_other(a, b, 10.0, 0.85),
+                "{} and {} draw the same path",
+                a.id,
+                b.id
+            );
+        }
+    }
+}
+
+#[test]
+fn paths_forty_metres_apart_both_survive_at_another_latitude() {
+    // The same ground at 46.07, where a cell edge splits the road in two:
+    // the lines sit 40 m apart, and a new path is what the athlete should
+    // see.
+    let tracks = near_parallel_lines(15, 40, 0.07);
+    let sections = detect(&tracks);
+    dump(&sections);
+    assert_eq!(sections.len(), 2, "both paths keep a line");
+    let quiet = metre_samples(&[(200.0, 0.0), (1800.0, 0.0)], 10.0);
+    let busy = metre_samples(&[(200.0, 40.0), (1800.0, 40.0)], 10.0);
+    let moved = |s: Vec<GpsPoint>| {
+        shapes::translate_deg(vec![("s".to_string(), s)], 0.07, 0.0)
+            .pop()
+            .unwrap()
+            .1
+    };
+    for line in [moved(quiet), moved(busy)] {
+        assert!(
+            coverage(&line, &sections, 10.0) >= 0.8,
+            "a path 40 m from another lost its line"
+        );
+    }
+}

@@ -100,7 +100,8 @@
 use super::fasthash::{FastMap, FastSet};
 use super::grid::{CellGrid, bresenham_cells, bresenham_iter, bridges, runs_in_cells};
 use super::identity::{
-    GROUND_TOL_M, IdentityPlan, RECUT_AGREEMENT, RetireReason, mutual_overlap, shares_ground,
+    GROUND_TOL_M, IdentityPlan, RECUT_AGREEMENT, RetireReason, coverage, mutual_overlap,
+    shares_ground,
 };
 use super::{
     FrequentSection, MedoidCtx, MedoidFresh, MedoidMemo, Pass, SectionConfig, SectionPortion,
@@ -5346,6 +5347,51 @@ fn drawn_population(
         .collect()
 }
 
+/// How near two drawn lines must run to be one path on the screen. Far
+/// tighter than [`GROUND_TOL_M`]: a real path 40 m away is a line the
+/// athlete should see, and only a line drawn on top of another is a
+/// duplicate.
+const TWIN_TOL_M: f64 = 10.0;
+
+/// The share of each line, and of each line's counted activities, the other
+/// must carry for the two to be one drawn path.
+const TWIN_SHARE: f64 = 0.85;
+
+/// Whether two sections draw the same path with the same visits: each line
+/// lies within [`TWIN_TOL_M`] of the other over [`TWIN_SHARE`] of its
+/// length, and each counts [`TWIN_SHARE`] of the other's activities. A cell
+/// edge between two close paths makes one road two nodes with different
+/// traffic; once their lines settle on the same path the traffic test
+/// over node tracks cannot see it, and the athlete would see one effort
+/// listed, ranked and timed twice.
+fn drawn_twins(a: &FrequentSection, b: &FrequentSection) -> bool {
+    if a.polyline.len() < 2 || b.polyline.len() < 2 {
+        return false;
+    }
+    let a_ids: HashSet<&str> = a.activity_ids.iter().map(String::as_str).collect();
+    let b_ids: HashSet<&str> = b.activity_ids.iter().map(String::as_str).collect();
+    let shared = a_ids.intersection(&b_ids).count() as f64;
+    shared >= TWIN_SHARE * a_ids.len() as f64
+        && shared >= TWIN_SHARE * b_ids.len() as f64
+        && coverage(&a.polyline, &b.polyline, TWIN_TOL_M) >= TWIN_SHARE
+        && coverage(&b.polyline, &a.polyline, TWIN_TOL_M) >= TWIN_SHARE
+}
+
+/// The record of a line backed off because `kept` draws the same path.
+fn twin_record(dropped: &FrequentSection, kept: &FrequentSection) -> BoundaryRecord {
+    let mid = dropped.polyline[dropped.polyline.len() / 2];
+    BoundaryRecord {
+        latitude: mid.latitude,
+        longitude: mid.longitude,
+        section_ids: vec![kept.id.clone()],
+        reason: BoundaryReason::Backoff {
+            represented: dropped.activity_ids.len() as u32,
+            probed: dropped.activity_ids.len() as u32,
+            score_metres: dropped.distance_meters,
+        },
+    }
+}
+
 /// The record of a section whose drawn population sits under the floor that
 /// created it, or `None` when it holds. One judge for the redraw in the
 /// draw step and the recount after the chain alignment, so a line re-cut
@@ -7862,6 +7908,15 @@ fn detect_for_cluster_with_grid(
                 orphaned.extend(node.cells.iter().copied());
                 continue;
             }
+            // The traffic test above ran on the node's own tracks. Now that
+            // the line and its drawn population are settled, an accepted
+            // line over the same path with the same visits already shows
+            // this ground: the earlier line stands.
+            if let Some(kept) = sections.iter().find(|a| drawn_twins(a, &section)) {
+                records.push(twin_record(&section, kept));
+                orphaned.extend(node.cells.iter().copied());
+                continue;
+            }
             info!(
                 "[Unified]   node cell0={:?} cells={} approx_len={:.0} portions={} → {} len={:.0} visits={}",
                 node.cells[0],
@@ -8161,6 +8216,19 @@ fn detect_for_cluster_with_grid(
         ) {
             records.push(record);
             dropped.push(r.section);
+            continue;
+        }
+        // The re-cut can also bring two lines onto one path: the later of
+        // the pair goes, the earlier keeps the ground.
+        for o in 0..sections.len() {
+            if o == r.section || dropped.contains(&o) || dropped.contains(&r.section) {
+                continue;
+            }
+            if drawn_twins(&sections[r.section], &sections[o]) {
+                let (kept, gone) = (o.min(r.section), o.max(r.section));
+                records.push(twin_record(&sections[gone], &sections[kept]));
+                dropped.push(gone);
+            }
         }
     }
     if !dropped.is_empty() {

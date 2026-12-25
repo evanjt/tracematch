@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -26,7 +29,7 @@ jobs:
       # rust-toolchain.toml names the version, and this reads it from there.
       - name: Install the pinned toolchain
         run: rustup toolchain install
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # A stale lockfile used to surface at the publish dry run, eight minutes
       # in. Resolving it first fails the same way in seconds.
       - name: Fetch (locked)
@@ -82,7 +85,7 @@ jobs:
         run: |
           rustup toolchain install
           rustup target add wasm32-unknown-unknown
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: tracematch-wasm
       - name: Check (wasm32)
@@ -101,7 +104,7 @@ jobs:
         run: |
           rustup toolchain install
           rustup target add wasm32-unknown-unknown
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: tracematch-wasm
       - uses: actions/setup-node@v4
@@ -110,14 +113,14 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@v0.4.0
+        uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
       # The worker's types come from the generated tracematch_wasm.d.ts, so
       # the package has to exist before svelte-check runs. No wasm-opt: this
       # job only needs the bindings.
       - name: Build WASM package
         run: wasm-pack build tracematch-wasm --target web --out-dir ../web/src/lib/wasm/pkg --no-opt
       - name: Install web dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: web
       - name: Typecheck
         run: npm run check
@@ -141,7 +144,7 @@ jobs:
       # rust-toolchain.toml names the version, and this reads it from there.
       - name: Install the pinned toolchain
         run: rustup toolchain install
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Cache the GeoLife archive
         uses: actions/cache@v4
         with:

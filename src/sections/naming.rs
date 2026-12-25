@@ -17,7 +17,8 @@ use crate::GpsPoint;
 use crate::geo_utils::haversine_distance;
 
 use super::identity::{
-    CARRY_COVERAGE, COVERAGE_STEP_M, GROUND_TOL_M, covered_within, resample_by_arc,
+    CARRY_COVERAGE, COVERAGE_STEP_M, GROUND_TOL_M, covered_distances, covered_within,
+    resample_by_arc,
 };
 
 /// Core floor: three ~100 m evidence cells, expressed through the ground
@@ -91,6 +92,26 @@ pub fn coverage_and_offset(core: &[GpsPoint], line: &[GpsPoint]) -> (f64, f64) {
         covered as f64 / core.len() as f64,
         offset_sum / covered as f64,
     )
+}
+
+/// How far `line` runs beside `reference` over the ground they share: the
+/// `percentile` (0 to 1) of the distances of `line`'s covered points from
+/// `reference`. A point further than the ground tolerance is not shared
+/// ground and is left out. `None` when either line is too short or they
+/// share no ground.
+pub fn sideways_offset(line: &[GpsPoint], reference: &[GpsPoint], percentile: f64) -> Option<f64> {
+    if line.len() < 2 || reference.len() < 2 {
+        return None;
+    }
+    let line = resample_by_arc(line, COVERAGE_STEP_M);
+    let reference = resample_by_arc(reference, COVERAGE_STEP_M);
+    let mut distances = covered_distances(&line, &reference, GROUND_TOL_M);
+    if distances.is_empty() {
+        return None;
+    }
+    distances.sort_by(f64::total_cmp);
+    let rank = (percentile.clamp(0.0, 1.0) * (distances.len() - 1) as f64).round() as usize;
+    Some(distances[rank])
 }
 
 /// A qualifying candidate's score against one named footprint.
@@ -361,6 +382,17 @@ mod tests {
         assert!(off > 5.0 && off < GROUND_TOL_M);
         assert_eq!(coverage_and_offset(&named, &[]), (0.0, f64::INFINITY));
         assert_eq!(coverage_and_offset(&[], &named), (0.0, f64::INFINITY));
+    }
+
+    #[test]
+    fn sideways_offset_reads_the_percentile_of_the_shared_ground() {
+        let reference = line(100, 10.0, 0.0);
+        let aside = line(100, 10.0, 12.0);
+        let got = sideways_offset(&aside, &reference, 0.95).expect("shared ground");
+        assert!((got - 12.0).abs() < 1.0, "{got}");
+        let far = line(100, 10.0, 200.0);
+        assert_eq!(sideways_offset(&far, &reference, 0.95), None);
+        assert_eq!(sideways_offset(&aside, &[], 0.95), None);
     }
 
     #[test]

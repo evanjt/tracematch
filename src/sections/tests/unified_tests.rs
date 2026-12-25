@@ -2377,3 +2377,61 @@ fn line_stations_keep_the_same_points_whichever_way_a_line_is_stored() {
     };
     assert_eq!(kept(&line), kept(&turned));
 }
+
+fn twin_line(ids: std::ops::Range<usize>, north_m: f64) -> FrequentSection {
+    // 100 points over 2 km due east at 46.0, shifted `north_m` metres north.
+    let dlat = north_m / 111_320.0;
+    let mut s = FrequentSection {
+        id: "s".to_string(),
+        name: None,
+        sport_type: "Run".to_string(),
+        polyline: Vec::new(),
+        representative_activity_id: "a".to_string(),
+        representative_range: None,
+        representative_reversed: false,
+        activity_ids: Vec::new(),
+        activity_portions: Vec::new(),
+        visit_count: 0,
+        distance_meters: 2000.0,
+        activity_traces: HashMap::new(),
+        confidence: 1.0,
+        observation_count: 1,
+        average_spread: 0.0,
+        point_density: Vec::new(),
+        scale: None,
+        is_user_defined: false,
+        stability: 1.0,
+        elevation_gain_m: None,
+        avg_grade_percent: None,
+        version: 1,
+        updated_at: None,
+        created_at: None,
+        enrichment: Default::default(),
+        rank: None,
+    };
+    s.polyline = (0..100)
+        .map(|i| GpsPoint::new(46.0 + dlat, 7.0 + i as f64 * 0.00026))
+        .collect();
+    s.activity_ids = ids.map(|i| format!("a{i}")).collect();
+    s
+}
+
+#[test]
+fn lines_drawn_on_one_path_with_the_same_visits_are_twins() {
+    assert!(drawn_twins(&twin_line(0..55, 0.0), &twin_line(0..55, 3.0)));
+    // Visits a little apart still count as the same effort.
+    assert!(drawn_twins(&twin_line(0..55, 0.0), &twin_line(3..55, 3.0)));
+}
+
+#[test]
+fn a_path_forty_metres_away_is_not_a_twin_whatever_its_visits() {
+    assert!(!drawn_twins(
+        &twin_line(0..55, 0.0),
+        &twin_line(0..55, 40.0)
+    ));
+}
+
+#[test]
+fn the_same_path_with_other_visits_is_not_a_twin() {
+    assert!(!drawn_twins(&twin_line(0..15, 0.0), &twin_line(0..55, 3.0)));
+}
