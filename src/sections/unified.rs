@@ -8769,6 +8769,10 @@ pub struct SectionGeometryChange {
     pub endpoint_shift_m: f64,
     /// Signed length change in metres: positive means the section grew.
     pub length_delta_m: f64,
+    /// Set on a `held` entry whose `current` is new ground the frozen
+    /// `previous` claims, a cut that would otherwise have been added beside
+    /// it. Clear when `current` is `previous` itself drawn again.
+    pub withheld_ground: bool,
 }
 
 /// What a fold is allowed to do to geometry the caller already holds.
@@ -9281,6 +9285,7 @@ fn resolve_fold(
         endpoint_shift_m: endpoint_shift_m(prev, cur),
         length_delta_m: crate::matching::calculate_route_distance(&cur.polyline)
             - crate::matching::calculate_route_distance(&prev.polyline),
+        withheld_ground: false,
     };
     let moved = |prev: &FrequentSection, cur: &FrequentSection| {
         let length_delta = crate::matching::calculate_route_distance(&cur.polyline)
@@ -9378,7 +9383,10 @@ fn resolve_fold(
                         .iter()
                         .find(|fz| shares_ground(&fz.polyline, &cand.polyline))
                         .expect("a claim matched above");
-                    held.push(change(fz, cand));
+                    held.push(SectionGeometryChange {
+                        withheld_ground: true,
+                        ..change(fz, cand)
+                    });
                 }
             }
         }

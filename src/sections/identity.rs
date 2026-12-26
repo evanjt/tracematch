@@ -2043,6 +2043,46 @@ impl HysteresisState {
             .map(|(id, _)| id.clone())
             .collect()
     }
+
+    /// Every visible id with an active debounce and what it is counting
+    /// toward, sorted by id: the confirmations each kind of change has so
+    /// far, the line a re-cut would snap to, and how many a change needs.
+    /// A ledger counts both kinds at once, so one id may be counting toward
+    /// a re-cut and a removal together; a count of zero is no proposal.
+    pub fn pending_changes(&self) -> Vec<PendingCount<'_>> {
+        self.pending
+            .iter()
+            .map(|(id, p)| PendingCount {
+                id,
+                recut: if p.target.is_some() {
+                    p.recut_streak
+                } else {
+                    0
+                },
+                target: p.target.as_ref().map(|t| t.polyline.as_slice()),
+                removal: p.dissolve_streak,
+                needed: self.params.k,
+            })
+            .collect()
+    }
+}
+
+/// What the debounce of one visible id has counted, read by
+/// [`HysteresisState::pending_changes`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PendingCount<'a> {
+    /// The visible id.
+    pub id: &'a str,
+    /// Steps that proposed a re-cut onto `target` since the last decisive
+    /// continuation, zero when no re-cut is proposed.
+    pub recut: u8,
+    /// The line a re-cut would take once it reaches `needed`.
+    pub target: Option<&'a [GpsPoint]>,
+    /// Steps that proposed removing the id since the last decisive
+    /// continuation.
+    pub removal: u8,
+    /// The count at which either change applies.
+    pub needed: u8,
 }
 
 #[cfg(test)]
