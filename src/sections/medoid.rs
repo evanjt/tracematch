@@ -59,6 +59,24 @@ impl MedoidMemo {
         self.amds.get(&(a.min(b), a.max(b))).copied()
     }
 
+    /// Drop every pair score that names a pass of track `n`. The passes keep
+    /// their numbers, since [`Self::intern`] numbers by count and a number
+    /// freed here would be handed to the next pass while another still held
+    /// it; a retired track's passes are never looked up again.
+    pub(crate) fn forget_track(&mut self, n: u32) {
+        let gone: HashSet<u32> = self
+            .passes
+            .iter()
+            .filter(|(pass, _)| pass.0 == n)
+            .map(|(_, &num)| num)
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        self.amds
+            .retain(|(a, b), _| !gone.contains(a) && !gone.contains(b));
+    }
+
     /// Clear the memo once it has grown past `cap` pairs.
     pub(crate) fn sweep(&mut self, cap: usize) {
         if self.amds.len() > cap {

@@ -99,6 +99,21 @@ impl SectionEvidenceCache {
             .sum()
     }
 
+    /// Member ids of every cluster that owes a cut, buckets in name order: the
+    /// tracks a fold reads whatever it routes, so a caller planning its pool
+    /// with [`pool_for_fold`] adds these. A removal leaves the cluster it took
+    /// an activity from owing one.
+    pub fn dirty_member_ids(&self) -> Vec<String> {
+        let mut sports: Vec<&String> = self.sports.keys().collect();
+        sports.sort_unstable();
+        sports
+            .into_iter()
+            .flat_map(|s| self.sports[s].iter())
+            .filter(|c| c.dirty)
+            .flat_map(|c| c.member_ids.iter().cloned())
+            .collect()
+    }
+
     /// Member ids of the clusters recomputed since the last resolve step: what
     /// a fold's resolve reads beside the ids it routed. A checkpoint carries
     /// the mark, so a resumed fold reads the clusters its interrupted run cut.
@@ -256,6 +271,90 @@ impl SectionEvidenceCache {
         }
         out
     }
+
+    /// Take one activity out of the cache, as if it had never been folded:
+    /// it left the library, or its track or clock was replaced and it will
+    /// be folded again as new.
+    ///
+    /// The cluster that held it keeps the members left, split into the
+    /// clusters their bounds still connect, each marked dirty, so the next
+    /// fold cuts exactly those members again: what a cold detect of the
+    /// library without the activity cuts on that ground. Every other cluster
+    /// keeps its cut. The memos that name the activity go with it, and its
+    /// interned number is retired, so the id stored again is a new track to
+    /// every memo rather than a hit on the old one's points.
+    ///
+    /// A cluster left with no member, no sections and no cut owed is dropped.
+    /// One that had sections, or already owed a cut, stays, empty and dirty,
+    /// so the next fold still runs and takes out of the catalogue what the
+    /// cluster last gave it; that fold drops it. An earlier removal from the
+    /// same cluster is what leaves it owing a cut with its sections gone.
+    ///
+    /// Returns whether a cluster held the activity.
+    pub fn remove_activity(&mut self, id: &str) -> bool {
+        self.leaves.forget_track(id);
+        let mut held = false;
+        // Each bucket is changed on its own, so the order they are visited in
+        // does not matter.
+        #[allow(clippy::iter_over_hash_type)]
+        for clusters in self.sports.values_mut() {
+            let Some(at) = clusters
+                .iter()
+                .position(|c| c.member_ids.iter().any(|m| m == id))
+            else {
+                continue;
+            };
+            held = true;
+            let mut cluster = clusters.remove(at);
+            let owes_fold = !cluster.sections.is_empty() || cluster.dirty;
+            cluster.retain_members(|m| m != id);
+            let mut parts = split_connected(&cluster, CLUSTER_GAP_M);
+            if parts.is_empty() && owes_fold {
+                let mut emptied = ClusterEvidence::empty();
+                emptied.dirty = true;
+                parts.push(emptied);
+            }
+            for (k, part) in parts.into_iter().enumerate() {
+                clusters.insert(at + k, part);
+            }
+        }
+        held
+    }
+}
+
+/// The members of `cluster` regrouped into the clusters their padded bounds
+/// connect, by the relation [`geo_clusters`] and routing both use. Each part
+/// keeps its members in the order the cluster held them, and is marked dirty
+/// with no grid and no sections, so the next fold cuts it from its members.
+fn split_connected(cluster: &ClusterEvidence, gap_m: f64) -> Vec<ClusterEvidence> {
+    let n = cluster.member_ids.len();
+    let padded: Vec<Bbox> = cluster
+        .member_bboxes
+        .iter()
+        .map(|&b| pad_bbox(b, gap_m))
+        .collect();
+    let mut uf: crate::union_find::UnionFind<usize> = crate::union_find::UnionFind::new();
+    for i in 0..n {
+        uf.make_set(i);
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if boxes_overlap(padded[i], padded[j]) {
+                uf.union(&i, &j);
+            }
+        }
+    }
+    let mut part_of: HashMap<usize, usize> = HashMap::new();
+    let mut parts: Vec<ClusterEvidence> = Vec::new();
+    for i in 0..n {
+        let root = uf.find(&i);
+        let at = *part_of.entry(root).or_insert_with(|| {
+            parts.push(ClusterEvidence::empty());
+            parts.len() - 1
+        });
+        parts[at].push_member(&cluster.member_ids[i], cluster.member_bboxes[i]);
+    }
+    parts
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -284,6 +383,15 @@ pub(super) fn fold_by_sport(
             (id, (pts, secs))
         })
         .collect();
+
+    // A cluster a removal emptied has nothing to cut. It was kept only so this
+    // fold would run and take its sections out, which assembling without it
+    // does.
+    // Each bucket is pruned on its own, so the visiting order does not matter.
+    #[allow(clippy::iter_over_hash_type)]
+    for clusters in cache.sports.values_mut() {
+        clusters.retain(|c| !c.member_ids.is_empty());
+    }
 
     // Phase 1, ROUTE every new activity into its sport's clusters, marking each
     // touched cluster dirty. Routing stays per-id and ordered because routing a

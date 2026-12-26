@@ -205,7 +205,9 @@ fn track_num(leaves: &mut LeafMemos, id: &str) -> u32 {
     if let Some(&n) = leaves.track_ids.get(id) {
         return n;
     }
-    let next = leaves.track_ids.len() as u32;
+    // Every number below `track_ids.len() + retired_tracks` has been handed
+    // out, so this one is fresh even after a track was forgotten.
+    let next = leaves.track_ids.len() as u32 + leaves.retired_tracks;
     leaves.track_ids.insert(id.to_string(), next);
     next
 }
@@ -1105,8 +1107,8 @@ fn rescue_confirmed(
     }
 
     // A box is a pure function of the track's points, on the same contract as
-    // every other leaf: immutable per id, and the holder drops the whole cache
-    // when a track's GPS changes. Without the memo a warm add that touches one
+    // every other leaf: immutable per id, and the holder takes the track out of
+    // the cache when its GPS changes. Without the memo a warm add that touches one
     // cluster re-walks every point of every track in it, which is the half of
     // the veto that stayed invisible while the corpus was flat.
     let bboxes: Vec<Bbox> = tracks
@@ -9102,6 +9104,20 @@ impl PassMemo {
         self.counted += tracks;
     }
 
+    /// Drop one track's passes over every line, so a line it crosses again
+    /// counts it afresh.
+    fn forget_track(&mut self, id: &str) {
+        // Dropping one key from each line does not depend on order.
+        #[allow(clippy::iter_over_hash_type)]
+        for line in self
+            .this_fold
+            .values_mut()
+            .chain(self.last_fold.values_mut())
+        {
+            line.remove(id);
+        }
+    }
+
     fn next_fold(&mut self) {
         self.last_fold = std::mem::take(&mut self.this_fold);
     }
@@ -9498,7 +9514,8 @@ fn disambiguate_id(id: &str, reserved: &HashSet<String>, emitted: &[FrequentSect
 /// Memoised pure leaves of the per-cluster pipeline, carried in the evidence
 /// cache so a routine add pays only for the ground it touched. Every entry is
 /// a pure function of its key; track data is immutable per id (the engine
-/// drops the whole cache when a track's GPS changes) and the tunables are
+/// takes a track out of the cache when its GPS changes, which forgets what
+/// these hold for it, see [`LeafMemos::forget_track`]) and the tunables are
 /// fixed for a cache's lifetime. A track's time stream is held to that same
 /// contract, but it is fetched separately and arrives after the points, so the
 /// one leaf that reads it keys on whether it had one and not on
@@ -9545,9 +9562,14 @@ struct LeafMemos {
     coverage: HashMap<(u64, u64), (f64, f64)>,
     /// Chain-reference decisions by line, track and cut.
     unify: HashMap<UnifyKey, Option<(usize, usize)>>,
-    /// Track ids interned to small numbers, append-only for the cache's
-    /// life, so every key below names a track without a string.
+    /// Track ids interned to small numbers, so every key below names a
+    /// track without a string. A number is never handed out twice for the
+    /// cache's life: a forgotten track's number is retired with it.
     track_ids: HashMap<String, u32>,
+    /// Numbers retired from `track_ids` by [`LeafMemos::forget_track`]. A
+    /// cache written before any was retired reads none.
+    #[serde(default)]
+    retired_tracks: u32,
     /// The representative pick per (render, line): which pass of the
     /// medoid activity the section draws.
     defaults: HashMap<(u64, u64), Option<usize>>,
@@ -9639,6 +9661,56 @@ struct LeafMemos {
     render_tests: usize,
 }
 
+impl LeafMemos {
+    /// Forget one track, as the cache must when the track leaves the library
+    /// or its points or clock are replaced under the same id.
+    ///
+    /// Its interned number is retired, so no entry filed under it is read
+    /// again and the id, stored again, is a new track to every memo. The
+    /// entries that name the track are dropped, and so is everything a memo
+    /// keyed on something else holds for it by id: its lift spans, its
+    /// bounds, and its passes over drawn and emitted lines.
+    fn forget_track(&mut self, id: &str) {
+        self.lift_candidates.remove(id);
+        self.track_bounds.remove(id);
+        // Iterating to drop one key from each value does not depend on order.
+        #[allow(clippy::iter_over_hash_type)]
+        for per_track in self.drawn.values_mut() {
+            per_track.remove(id);
+        }
+        self.passes.forget_track(id);
+        let Some(n) = self.track_ids.remove(id) else {
+            return;
+        };
+        self.retired_tracks += 1;
+        self.footprints.retain(|k, _| k.track != n);
+        self.node_portions.retain(|k, _| k.track != n);
+        self.track_portions.retain(|k, _| k.track != n);
+        self.support_cells.retain(|k, _| k.track != n);
+        self.unify.retain(|k, _| k.track != n);
+        self.end_clips.retain(|k, _| k.track != n);
+        self.agreements.retain(|k, _| k.track != n);
+        self.pens.retain(|k, _| k.track != n);
+        self.floor_stretches.retain(|k, _| k.track != n);
+        self.consensus
+            .retain(|k, _| k.portions.iter().all(|p| p.0 != n));
+        self.render
+            .retain(|k, _| k.portions.iter().all(|p| p.0 != n));
+        self.drawn.retain(|k, _| k.render.0 != n);
+        self.rescues.retain(|k, _| k.0 != n);
+        // Clearing one number from each verdict does not depend on order.
+        #[allow(clippy::iter_over_hash_type)]
+        for verdict in self.rescues.values_mut() {
+            if verdict.rescuer == Some(n) {
+                verdict.rescuer = None;
+            }
+            verdict.cleared.retain(|&c| c != n);
+        }
+        self.supports.forget_track(n);
+        self.medoid.forget_track(n);
+    }
+}
+
 /// Per-track lift candidate spans, each stamped with the stream it was
 /// scanned from: the length where one covered every point, `None` where none
 /// did, which is the state [`lift_spans_tuned`] reduces a ragged one to
@@ -9646,8 +9718,8 @@ struct LeafMemos {
 /// so the memo holds one row per track rather than one per stream it has seen.
 ///
 /// Every other leaf here keys on the activity id alone, because a track's
-/// points are immutable per id and the holder drops the whole cache when they
-/// change. A stream is held to that same contract but does not arrive with the
+/// points are immutable per id and the holder takes the track out of the cache
+/// when they change. A stream is held to that same contract but does not arrive with the
 /// points: the ingest fetches streams in a second pass over the activities that
 /// landed, and an upgraded install backfills them later still. Without the
 /// stamp, the first fold after a stream arrives is answered from the untimed
@@ -9806,6 +9878,13 @@ impl SupportMemo {
 
     fn next_fold(&mut self) {
         self.last_fold = std::mem::take(&mut self.this_fold);
+    }
+
+    /// Drop every render whose portions name track `n`.
+    fn forget_track(&mut self, n: u32) {
+        let names = |k: &RenderKey| k.portions.iter().any(|p| p.0 == n);
+        self.this_fold.retain(|k, _| !names(k));
+        self.last_fold.retain(|k, _| !names(k));
     }
 }
 
