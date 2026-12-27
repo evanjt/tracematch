@@ -14,6 +14,7 @@ mod fasthash;
 mod grid;
 mod identity;
 pub mod interestingness;
+mod line_fit;
 mod medoid;
 mod naming;
 mod portions;

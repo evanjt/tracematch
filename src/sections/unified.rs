@@ -100,8 +100,8 @@
 use super::fasthash::{FastMap, FastSet};
 use super::grid::{CellGrid, bresenham_cells, bresenham_iter, bridges, runs_in_cells};
 use super::identity::{
-    GROUND_TOL_M, IdentityPlan, RECUT_AGREEMENT, RetireReason, coverage, mutual_overlap,
-    shares_ground,
+    GROUND_TOL_M, IdentityPlan, RECUT_AGREEMENT, RetireReason, SPLIT_SHED_SHARE, coverage,
+    mutual_overlap, shares_ground,
 };
 use super::{
     FrequentSection, MedoidCtx, MedoidFresh, MedoidMemo, Pass, SectionConfig, SectionPortion,
@@ -5349,6 +5349,126 @@ fn drawn_population(
         .collect()
 }
 
+/// Derived: enough passes that a lane holding a majority of a section's
+/// rides is all but certain to offer one, at an even stride through the
+/// canonical order, while a misfit line on a 128-ride section stays a few
+/// thousand track walks.
+const REFIT_PASSES: usize = 24;
+
+/// The pass a drawn line should move to when fewer than half the rides it
+/// lists lie on it, as `(track, start, end)`. The drawn pass is offered
+/// first and every other is a listed ride's own clean pass over the line,
+/// so the line stays one real traversal of the same ground; the winner is
+/// cut to the stretch at least half the rides reach.
+#[allow(clippy::too_many_arguments)]
+fn refit_to_members(
+    section: &FrequentSection,
+    drawn: (usize, usize, usize),
+    sport_tracks: &[(&str, TrackView)],
+    track_index: &HashMap<&str, usize>,
+    track_map: &HashMap<&str, TrackView>,
+    near: f64,
+    gap: f64,
+    tun: &Tunables,
+    config: &SectionConfig,
+) -> Option<(usize, usize, usize)> {
+    let members: Vec<TrackView> = section
+        .activity_ids
+        .iter()
+        .filter_map(|id| track_map.get(id.as_str()).copied())
+        .collect();
+    let line = sport_tracks[drawn.0].1.slice(drawn.1..drawn.2);
+    let mut passes: Vec<(usize, usize, usize)> = section
+        .activity_portions
+        .iter()
+        .filter_map(|p| {
+            let t = *track_index.get(p.activity_id.as_str())?;
+            Some((t, p.start_index as usize, p.end_index as usize))
+        })
+        .filter(|&(t, s, e)| (t, s, e) != drawn && s < e && e <= sport_tracks[t].1.len())
+        .collect();
+    passes.sort_unstable_by(|a, b| {
+        sport_tracks[a.0]
+            .0
+            .cmp(sport_tracks[b.0].0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+    });
+    passes.dedup();
+    // The drawn line is judged before any other pass is walked: a line
+    // that fits pays for one judgement only.
+    if super::line_fit::fits(line, &members) {
+        return None;
+    }
+    let stride = passes.len().div_ceil(REFIT_PASSES).max(1);
+    let (first, last) = (line.at(0), line.at(line.len() - 1));
+    let offered: Vec<(usize, usize, usize)> = std::iter::once(drawn)
+        .chain(
+            passes
+                .into_iter()
+                .step_by(stride)
+                .filter_map(|(t, s, e)| {
+                    reach_floor(
+                        sport_tracks[t].1,
+                        s,
+                        e,
+                        (first, last),
+                        config.min_section_length,
+                    )
+                    .map(|(s, e)| (t, s, e))
+                })
+                .filter(|&(t, s, e)| {
+                    let seg = sport_tracks[t].1.slice(s..e);
+                    self_pass_penalty(seg, near, gap).max(out_and_back_penalty(seg, near, gap))
+                        <= tun.self_pass_clean
+                }),
+        )
+        .collect();
+    let lines: Vec<TrackView> = offered
+        .iter()
+        .map(|&(t, s, e)| sport_tracks[t].1.slice(s..e))
+        .collect();
+    let (k, s, e) = super::line_fit::refit(&lines, &members, config.min_section_length)?;
+    let (t, ps, _) = offered[k];
+    Some((t, ps + s, ps + e))
+}
+
+/// A ride's pass over a drawn line, grown along its own track until it
+/// reaches `min_len`, or `None` when the track is too short. Riders who
+/// leave the line before its end ride a pass under the floor, and growing
+/// it from the end that left the line follows where they went, so a line
+/// that overshoots their turn can hand over to one that takes it. The end
+/// farther from either of the line's `ends` grows first.
+fn reach_floor(
+    track: TrackView,
+    s: usize,
+    e: usize,
+    ends: (GpsPoint, GpsPoint),
+    min_len: f64,
+) -> Option<(usize, usize)> {
+    let off = |p: GpsPoint| {
+        crate::geo_utils::haversine_distance(&p, &ends.0)
+            .min(crate::geo_utils::haversine_distance(&p, &ends.1))
+    };
+    let tail_first = off(track.at(e - 1)) >= off(track.at(s));
+    let (mut s, mut e) = (s, e);
+    let mut len = crate::matching::calculate_route_distance(track.slice(s..e));
+    for tail in [tail_first, !tail_first] {
+        while len < min_len {
+            if tail && e < track.len() {
+                len += crate::geo_utils::haversine_distance(&track.at(e - 1), &track.at(e));
+                e += 1;
+            } else if !tail && s > 0 {
+                len += crate::geo_utils::haversine_distance(&track.at(s - 1), &track.at(s));
+                s -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    (len >= min_len).then_some((s, e))
+}
+
 /// How near two drawn lines must run to be one path on the screen. Far
 /// tighter than [`GROUND_TOL_M`]: a real path 40 m away is a line the
 /// athlete should see, and only a line drawn on top of another is a
@@ -5608,8 +5728,54 @@ fn stranded_stretch(
     })
 }
 
+/// Whether a recount on a re-cut line leaves more than [`SPLIT_SHED_SHARE`]
+/// of the members counted on the old line off it. That is the share past
+/// which the incremental fold reads a longer cut as separate ground, and
+/// past it a chain re-cut has moved the line onto ground a minority rides.
+fn loses_members(counted: &[String], recount: &[SectionPortion]) -> bool {
+    if counted.is_empty() {
+        return false;
+    }
+    let kept: HashSet<&str> = recount.iter().map(|p| p.activity_id.as_str()).collect();
+    let lost = counted
+        .iter()
+        .filter(|id| !kept.contains(id.as_str()))
+        .count();
+    lost as f64 > SPLIT_SHED_SHARE * counted.len() as f64
+}
+
+/// Whether a re-cut line lies on a smaller share of the rides it would list
+/// than the line it replaces does of its own, and on fewer than half of
+/// them. A chain re-cut slices the line from the chain's one track, which
+/// can sit off the rides the section's own line was drawn on.
+fn recut_sits_off(
+    old_line: &[GpsPoint],
+    counted: &[String],
+    new_line: &[GpsPoint],
+    recount: &[SectionPortion],
+    track_map: &HashMap<&str, TrackView>,
+) -> bool {
+    let tracks = |ids: &mut dyn Iterator<Item = &str>| -> Vec<TrackView> {
+        let mut ids: Vec<&str> = ids.collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.iter()
+            .filter_map(|id| track_map.get(id).copied())
+            .collect()
+    };
+    let new_members = tracks(&mut recount.iter().map(|p| p.activity_id.as_str()));
+    let new_fit = super::line_fit::covered(TrackView::from(new_line), &new_members);
+    if 2 * new_fit >= new_members.len() {
+        return false;
+    }
+    let old_members = tracks(&mut counted.iter().map(String::as_str));
+    let old_fit = super::line_fit::covered(TrackView::from(old_line), &old_members);
+    old_fit * new_members.len() > new_fit * old_members.len()
+}
+
 /// What a section's line was before the chain alignment re-cut it, so a
-/// recount that finds nothing on the new line can put the old one back.
+/// recount that finds nothing on the new line, or loses most of the members
+/// counted on the old one, can put the old one back.
 struct Realigned {
     section: usize,
     render_track: usize,
@@ -7873,6 +8039,44 @@ fn detect_for_cluster_with_grid(
                 ids.sort();
                 section.activity_ids = ids;
                 section.activity_portions = drawn_portions;
+                if let Some((tf, fs, fe)) = refit_to_members(
+                    &section,
+                    (t_idx, rs, re),
+                    sport_tracks,
+                    &track_index,
+                    &track_map,
+                    near,
+                    gap,
+                    tun,
+                    config,
+                ) {
+                    let line = sport_tracks[tf].1.slice(fs..fe).to_vec();
+                    let regrown = drawn_population(
+                        &line,
+                        (track_nums[tf], fs, fe),
+                        &track_map,
+                        &bounds_of,
+                        config,
+                        cell_size,
+                        leaves,
+                    );
+                    if !regrown.is_empty() {
+                        let mut ids: Vec<String> = regrown
+                            .iter()
+                            .map(|p| p.activity_id.clone())
+                            .collect::<HashSet<_>>()
+                            .into_iter()
+                            .collect();
+                        ids.sort();
+                        section.distance_meters = crate::matching::calculate_route_distance(&line);
+                        section.polyline = line;
+                        section.representative_activity_id = sport_tracks[tf].0.to_string();
+                        section.representative_range = Some((fs as u32, fe as u32));
+                        section.visit_count = regrown.len() as u32;
+                        section.activity_ids = ids;
+                        section.activity_portions = regrown;
+                    }
+                }
             } else {
                 let mid = section.polyline[section.polyline.len() / 2];
                 records.push(BoundaryRecord {
@@ -8170,8 +8374,9 @@ fn detect_for_cluster_with_grid(
     );
     // The alignment re-cut these lines after their members were counted, so
     // the population is decided again on the line now shown: members, rows
-    // and visits belong to the line the athlete sees. A line nothing runs
-    // keeps the one it was counted on.
+    // and visits belong to the line the athlete sees. A line nothing runs,
+    // or one that more than a fifth of its counted members do not run
+    // whole, keeps the one it was counted on.
     let mut dropped: Vec<usize> = Vec::new();
     for r in realigned {
         let s = &mut sections[r.section];
@@ -8187,7 +8392,16 @@ fn detect_for_cluster_with_grid(
             cell_size,
             leaves,
         );
-        if portions.is_empty() {
+        if portions.is_empty()
+            || loses_members(&s.activity_ids, &portions)
+            || recut_sits_off(
+                &r.polyline,
+                &s.activity_ids,
+                &s.polyline,
+                &portions,
+                &track_map,
+            )
+        {
             s.polyline = r.polyline;
             s.distance_meters = r.distance_meters;
             s.representative_activity_id = r.representative_activity_id;

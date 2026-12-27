@@ -1153,3 +1153,54 @@ pub fn chain_with_an_overrunning_cover(
     ));
     out
 }
+
+/// One road from A to B, 800 m east, where most of the traffic turns off
+/// and a few riders run on east to C at 1500 m. `turn` riders run A to B
+/// and turn 600 m north or south, alternately; `through` riders run A to B
+/// to C and stop. A to B sits in a chain with all three onward lines.
+pub fn majority_turns_off(turn: usize, through: usize) -> Vec<(String, Vec<GpsPoint>)> {
+    let turning = (0..turn).map(|i| {
+        let off = if i % 2 == 0 { 600.0 } else { -600.0 };
+        let path = densify(&[(0.0, 0.0), (800.0, 0.0), (800.0, off)]);
+        (
+            format!("turn_{i}"),
+            track(&wobble(&path, HUMAN_WOBBLE_M, phase(i))),
+        )
+    });
+    let running_on = (0..through).map(|i| {
+        let path = densify(&[(0.0, 0.0), (1500.0, 0.0)]);
+        (
+            format!("through_{i}"),
+            track(&wobble(&path, HUMAN_WOBBLE_M, phase(turn + i))),
+        )
+    });
+    turning.chain(running_on).collect()
+}
+
+/// Twenty-one outings of one 1.4 km corridor, five of them 25 m beside it
+/// for the middle third. The five sit where the medoid's sampled comparison
+/// set falls in the canonical order, so they score against each other alone
+/// and the pick lands on their lane, which the other sixteen do not ride.
+pub fn sampled_lane(outings: usize) -> Vec<(String, Vec<GpsPoint>)> {
+    (0..outings)
+        .map(|i| {
+            let (x0, x1) = (2.0 * i as f64, 1400.0 - 2.0 * i as f64);
+            let path = if i % 4 == 0 && i + 1 < outings {
+                densify(&[
+                    (x0, 0.0),
+                    (470.0, 0.0),
+                    (490.0, 25.0),
+                    (920.0, 25.0),
+                    (940.0, 0.0),
+                    (x1, 0.0),
+                ])
+            } else {
+                densify(&[(x0, 0.0), (x1, 0.0)])
+            };
+            (
+                format!("lane_{i:02}"),
+                track(&wobble(&path, HUMAN_WOBBLE_M, phase(i))),
+            )
+        })
+        .collect()
+}

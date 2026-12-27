@@ -149,10 +149,9 @@ fn assert_catalogue_invariants(tracks: &[(String, Vec<GpsPoint>)], sections: &[F
             let within = a
                 .polyline
                 .iter()
-                .step_by(3)
                 .filter(|p| min_dist(p, &b.polyline) < 100.0)
                 .count() as f64
-                / a.polyline.iter().step_by(3).count().max(1) as f64;
+                / a.polyline.len().max(1) as f64;
             assert!(
                 within < 0.6,
                 "{} vs {}: {:.0}% shared corridor, represented ground must be trimmed, not re-emitted",
@@ -2076,6 +2075,44 @@ fn the_drawn_population_keeps_the_activity_floor() {
     }
 }
 
+/// Scenario: thirty rides run A to B and turn off north or south, five run
+/// on from B to C, so the A to B line sits in a chain with all three onward
+/// lines and the chain alignment may re-cut it from a ride that runs past B.
+/// Expected behaviour: the line over A to B keeps every ride that ran it
+/// whole; a re-cut that would take it from the majority onto ground only
+/// the minority rides is refused.
+#[test]
+fn a_redrawn_line_keeps_the_majority_that_ran_it() {
+    let tracks = shapes::majority_turns_off(30, 5);
+    let sections = detect(&tracks);
+    dump(&sections);
+    let spine = metre_samples(&[(100.0, 0.0), (700.0, 0.0)], 20.0);
+    let over_ab: Vec<&FrequentSection> = sections
+        .iter()
+        .filter(|s| spine.iter().all(|p| min_dist(p, &s.polyline) < 30.0))
+        .collect();
+    assert!(!over_ab.is_empty(), "no line covers A to B");
+    let best = over_ab
+        .iter()
+        .map(|s| s.activity_ids.len())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        best >= 30,
+        "the line over A to B lists {best} of the 35 rides that ran it whole"
+    );
+    for s in &over_ab {
+        let whole = runs_whole(&s.polyline, &tracks);
+        assert!(
+            whole.len() * 5 >= s.activity_ids.len() * 4,
+            "{}: {} rides run the drawn line whole against {} counted on it",
+            s.id,
+            whole.len(),
+            s.activity_ids.len()
+        );
+    }
+}
+
 /// The floor is a floor, not a margin: a drawn population of exactly
 /// `min_activities` is a section and must survive.
 #[test]
@@ -3116,4 +3153,93 @@ fn paths_forty_metres_apart_both_survive_at_another_latitude() {
             "a path 40 m from another lost its line"
         );
     }
+}
+
+/// Distance from `p` to the nearest segment of `track`, in a local plane.
+fn track_offset(p: &GpsPoint, track: &[GpsPoint]) -> f64 {
+    let m_lng = 111_320.0 * p.latitude.to_radians().cos();
+    let xy = |q: &GpsPoint| {
+        (
+            (q.longitude - p.longitude) * m_lng,
+            (q.latitude - p.latitude) * 111_132.0,
+        )
+    };
+    track
+        .windows(2)
+        .map(|w| {
+            let (a, b) = (xy(&w[0]), xy(&w[1]));
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 > 0.0 {
+                (-(a.0 * dx + a.1 * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (a.0 + t * dx).hypot(a.1 + t * dy)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// The section's members whose own track lies within 20 m of the line at
+/// the 95th percentile, judged at stations every 5 m along it.
+fn members_on_line<'a>(s: &'a FrequentSection, tracks: &[(String, Vec<GpsPoint>)]) -> Vec<&'a str> {
+    let stations = metre_samples_along(&s.polyline, 5.0);
+    s.activity_ids
+        .iter()
+        .filter(|id| {
+            let track = &tracks
+                .iter()
+                .find(|(t, _)| t == *id)
+                .expect("member track")
+                .1;
+            let mut d: Vec<f64> = stations.iter().map(|p| track_offset(p, track)).collect();
+            d.sort_by(|a, b| a.total_cmp(b));
+            d[((d.len() - 1) as f64 * 0.95).round() as usize] < 20.0
+        })
+        .map(String::as_str)
+        .collect()
+}
+
+/// Points every `step` metres along a polyline, both ends included.
+fn metre_samples_along(line: &[GpsPoint], step: f64) -> Vec<GpsPoint> {
+    let mut out = vec![line[0]];
+    let mut next = step;
+    let mut walked = 0.0;
+    for w in line.windows(2) {
+        let d = haversine_distance(&w[0], &w[1]);
+        while next <= walked + d && d > 0.0 {
+            let t = (next - walked) / d;
+            out.push(GpsPoint::new(
+                w[0].latitude + t * (w[1].latitude - w[0].latitude),
+                w[0].longitude + t * (w[1].longitude - w[0].longitude),
+            ));
+            next += step;
+        }
+        walked += d;
+    }
+    out.push(line[line.len() - 1]);
+    out
+}
+
+#[test]
+fn a_drawn_line_lies_on_the_rides_it_lists() {
+    // Scenario: sixteen outings ride one corridor and five run a lane 25 m
+    // beside it for its middle third, placed where the medoid's sampled
+    // scoring picks their lane.
+    // Expected behaviour: all twenty-one stay members, and the line is
+    // drawn where the sixteen ride, not on the lane only five do.
+    let tracks = shapes::sampled_lane(21);
+    let sections = detect(&tracks);
+    dump(&sections);
+    assert_catalogue_invariants(&tracks, &sections);
+    assert_eq!(sections.len(), 1, "the corridor is one section");
+    let s = &sections[0];
+    assert_eq!(s.activity_ids.len(), 21, "every outing stays listed");
+    let on = members_on_line(s, &tracks);
+    assert!(
+        on.len() >= 16,
+        "the line lies on {} of its {} members: {on:?}",
+        on.len(),
+        s.activity_ids.len()
+    );
 }
