@@ -27,7 +27,7 @@
 	"dependencies": {
 		"@sveltejs/adapter-static": "^3.0.10",
 		"@tmcw/togeojson": "^7.1.2",
-		"idb-keyval": "^6.2.2",
+		"idb-keyval": "^6.3.0",
 		"leaflet": "^1.9.4"
 	}
 }
